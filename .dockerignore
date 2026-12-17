@@ -1,0 +1,47 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# Python virtual environments & caches
+.venv
+venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+dist
+build
+*.egg-info
+
+# Secrets & environment files
+.env
+.env*
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/secrets*
+*.key
+*.pem
+keys.txt
+
+# Private per-association deployment notes
+deployments/*.local.*
+deployments/private
+
+# Local SQLite databases & test artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+tests/
+docs/
+
+# OS & editor metadata
+.DS_Store
+.idea
+.vscode

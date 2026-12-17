@@ -1,0 +1,161 @@
+# ==============================================================================
+# Company Brain for Asso — Stack Docker Compose autonome (avec Caddy TLS)
+# ==============================================================================
+# Usage :
+#   docker compose --env-file deploy/.env -f deploy/compose.yaml up -d
+#
+# Pour un VPS mutualisé disposant déjà d'un reverse-proxy Traefik, utilisez
+# plutôt `deploy/compose.traefik.yaml`.
+# ==============================================================================
+
+name: company-brain
+
+services:
+  mcp-gateway:
+    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:0.1.0}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - brain-gateway
+      - serve
+      - --transport
+      - http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    ports:
+      - "127.0.0.1:${GATEWAY_BIND_PORT:-18000}:8000"
+    environment:
+      TMPDIR: /tmp
+      BRAIN_PORT: "8000"
+      BRAIN_DB_DIR: /data/db
+      BRAIN_AUDIT_LOG: /data/audit/audit.jsonl
+      BRAIN_HOSTNAME: ${BRAIN_HOSTNAME:-localhost}
+      BRAIN_ALLOWED_HOSTS: ${BRAIN_ALLOWED_HOSTS:-${BRAIN_HOSTNAME:-localhost},${BRAIN_HOSTNAME:-localhost}:*,127.0.0.1,127.0.0.1:*,localhost,localhost:*,mcp-gateway,mcp-gateway:*}
+      BRAIN_PUBLIC_URL: https://${BRAIN_HOSTNAME:-localhost}
+      BRAIN_BASE_URL: https://${BRAIN_HOSTNAME:-localhost}
+      AUTH_MODE: ${AUTH_MODE:-github}
+      BRAIN_JWT_SECRET: ${BRAIN_JWT_SECRET:-}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_REDIRECT_URI: ${GITHUB_REDIRECT_URI:-https://${BRAIN_HOSTNAME:-localhost}/oauth/github/callback}
+      BRAIN_STATIC_TOKENS_JSON: ${BRAIN_STATIC_TOKENS_JSON:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      # Isolation physique au niveau noyau : le gateway ne peut JAMAIS modifier n1/n2/n3.db
+      - brain_db:/data/db:ro
+      # Seul le volume dédié au journal d'audit JSONL est monté en écriture
+      - brain_audit:/data/audit:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - brain_internal
+
+  indexer:
+    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:0.1.0}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - brain-indexer
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
+      TMPDIR: /tmp
+      BRAIN_PORT: "8001"
+      INDEXER_PORT: "8001"
+      BRAIN_DB_DIR: /data/db
+      BRAIN_REPO_N1: /data/repos/brain-n1
+      BRAIN_REPO_N2: /data/repos/brain-n2
+      BRAIN_REPO_N3: /data/repos/brain-n3
+      REPO_N1_NAME: ${REPO_N1_NAME:-brain-n1}
+      REPO_N2_NAME: ${REPO_N2_NAME:-brain-n2}
+      REPO_N3_NAME: ${REPO_N3_NAME:-brain-n3}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_PROJECT_NUMBER: ${GITHUB_PROJECT_NUMBER:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - brain_db:/data/db:rw
+      - brain_repos:/data/repos:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - brain_internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      BRAIN_HOSTNAME: ${BRAIN_HOSTNAME:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      mcp-gateway:
+        condition: service_healthy
+      indexer:
+        condition: service_healthy
+    networks:
+      - brain_internal
+
+volumes:
+  brain_db:
+  brain_repos:
+  brain_audit:
+  caddy_data:
+  caddy_config:
+
+networks:
+  brain_internal:
+    driver: bridge

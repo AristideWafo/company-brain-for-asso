@@ -1,0 +1,15 @@
+# Inventaire Ansible d'exemple — Company Brain for Asso
+# Copiez ce fichier vers `hosts.ini` (hors Git si adresses privées) et adaptez-le.
+# Prérequis recommandé : durcissement préalable du VPS via le rôle `vps-secure`
+# (SSH par clé uniquement, pare-feu UFW 22/80/443, mises à jour automatiques).
+
+[brain_hosts]
+brain-prod ansible_host=203.0.113.10 ansible_user=deploy ansible_port=22
+
+[brain_hosts:vars]
+# Mode reverse-proxy : "caddy" (VPS dédié vierge) ou "traefik" (VPS mutualisé)
+brain_proxy_mode=caddy
+brain_hostname=brain.asso.example.org
+brain_image=ghcr.io/aristidewafo/company-brain-for-asso:0.1.0
+brain_install_dir=/opt/company-brain-for-asso
+brain_gateway_bind_port=18000

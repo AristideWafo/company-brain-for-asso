@@ -227,7 +227,7 @@ sops -d deploy/secrets.enc.yaml > .env
 docker compose -f deploy/compose.yaml up -d
 
 # 3. Reconstruire les index
-docker compose exec indexer indexer rebuild --all
+docker compose exec indexer brain-indexer rebuild --all
 ```
 
 Connexion d'un client MCP : `https://brain.<domaine>/mcp` (OAuth).

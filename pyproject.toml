@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "company-brain-for-asso"
+dynamic = ["version"]
+description = "Multi-level secure knowledge base (Git + SQLite FTS5 + MCP) for associations"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Aristide WAFO" }]
+dependencies = [
+    "PyYAML>=6.0.2",
+    "jsonschema>=4.23.0",
+    "mcp>=1.6.0",
+    "PyJWT>=2.8.0",
+    "starlette>=0.41.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.27.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+brain-validate = "validator.cli:main"
+brain-indexer = "indexer.cli:main"
+brain-gateway = "gateway.cli:main"
+
+[tool.hatch.version]
+path = "VERSION"
+pattern = "^(?P<version>\\S+)"
+
+[tool.hatch.build.targets.wheel]
+packages = ["schemas", "validator", "indexer", "gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

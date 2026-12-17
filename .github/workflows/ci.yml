@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-test-validate:
+    name: Lint, Pytest, Fixtures & Ansible Syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install project and dev dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run Pytest suite (unit, integration & anti-leak)
+        run: uv run pytest -v
+
+      - name: Validate reference multi-level fixtures (N1/N2/N3 + RGPD)
+        run: uv run brain-validate --n1 testdata/n1 --n2 testdata/n2 --n3 testdata/n3
+
+      - name: Verify Ansible playbook syntax
+        run: uvx --from ansible-core ansible-playbook --syntax-check -i localhost, deploy/ansible/playbooks/site.yml
+
+  docker-smoke:
+    name: Docker Build & Compose Validation
+    runs-on: ubuntu-latest
+    needs:
+      - lint-test-validate
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        run: docker build --tag company-brain-for-asso:ci-smoke .
+
+      - name: Verify non-root UID 10001 and CLI entrypoints inside container
+        run: |
+          set -euo pipefail
+          CONTAINER_UID="$(docker run --rm --entrypoint id company-brain-for-asso:ci-smoke -u)"
+          test "${CONTAINER_UID}" = "10001"
+          docker run --rm company-brain-for-asso:ci-smoke brain-validate --help >/dev/null
+          docker run --rm company-brain-for-asso:ci-smoke brain-indexer --help >/dev/null
+          docker run --rm company-brain-for-asso:ci-smoke brain-gateway --help >/dev/null
+
+      - name: Validate standalone (Caddy) and shared (Traefik) Compose manifests
+        run: |
+          set -euo pipefail
+          docker compose --env-file deploy/.env.example -f deploy/compose.yaml config -q
+          docker compose --env-file deploy/.env.example -f deploy/compose.traefik.yaml config -q

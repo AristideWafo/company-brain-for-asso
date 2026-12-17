@@ -1,0 +1,27 @@
+---
+# Public defaults for role `brain_host` (override via inventory / host_vars / Vault)
+
+brain_install_dir: /opt/company-brain-for-asso
+brain_owner: root
+brain_group: root
+
+# Reverse-proxy mode: "caddy" (standalone VPS) or "traefik" (shared VPS with external network)
+brain_proxy_mode: caddy
+brain_compose_file: "{{ 'compose.traefik.yaml' if brain_proxy_mode == 'traefik' else 'compose.yaml' }}"
+
+# Immutable container image & endpoint settings
+brain_image: ghcr.io/aristidewafo/company-brain-for-asso:0.1.0
+brain_hostname: brain.asso.example.org
+brain_gateway_bind_port: 18000
+
+# Optional Ansible-managed .env content (prefer sops + age decryption on target or Ansible Vault).
+# When false, expects `{{ brain_install_dir }}/.env` to be provisioned via sops before starting.
+brain_manage_env_file: false
+brain_env_content: ""
+
+# Service lifecycle flags
+brain_pull_images: true
+brain_start_services: true
+brain_verify_healthcheck: true
+brain_healthcheck_retries: 12
+brain_healthcheck_delay: 3

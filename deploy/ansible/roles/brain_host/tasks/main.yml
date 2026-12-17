@@ -1,0 +1,124 @@
+---
+- name: Validate brain_host role inputs
+  ansible.builtin.assert:
+    that:
+      - brain_proxy_mode in ['caddy', 'traefik']
+      - brain_install_dir | length > 1
+      - brain_gateway_bind_port | int > 0
+    fail_msg: "Invalid brain_host configuration: brain_proxy_mode must be 'caddy' or 'traefik'."
+
+- name: Ensure Company Brain installation and operational directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ brain_owner }}"
+    group: "{{ brain_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ brain_install_dir }}", mode: "0750" }
+    - { path: "{{ brain_install_dir }}/backups", mode: "0700" }
+
+- name: Deploy Docker Compose and Caddy reverse-proxy manifests
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../../{{ item }}"
+    dest: "{{ brain_install_dir }}/{{ item }}"
+    owner: "{{ brain_owner }}"
+    group: "{{ brain_group }}"
+    mode: "0644"
+  loop:
+    - compose.yaml
+    - compose.traefik.yaml
+    - Caddyfile
+    - .env.example
+
+- name: Write secret .env file when managed by Ansible Vault
+  ansible.builtin.copy:
+    content: "{{ brain_env_content }}"
+    dest: "{{ brain_install_dir }}/.env"
+    owner: "{{ brain_owner }}"
+    group: "{{ brain_group }}"
+    mode: "0600"
+  no_log: true
+  when:
+    - brain_manage_env_file | bool
+    - brain_env_content | length > 0
+
+- name: Check presence of runtime .env configuration file
+  ansible.builtin.stat:
+    path: "{{ brain_install_dir }}/.env"
+  register: brain_env_stat
+
+- name: Assert runtime .env exists before validating or starting stack
+  ansible.builtin.assert:
+    that:
+      - brain_env_stat.stat.exists
+    fail_msg: >-
+      Missing {{ brain_install_dir }}/.env. Decrypt secrets with
+      `sops -d deploy/secrets.enc.yaml > {{ brain_install_dir }}/.env && chmod 600 {{ brain_install_dir }}/.env`
+      or enable `brain_manage_env_file: true` with Vault-encrypted `brain_env_content`.
+  when: brain_start_services | bool
+
+- name: Validate merged Docker Compose configuration before applying changes
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --env-file
+      - "{{ brain_install_dir }}/.env"
+      - -f
+      - "{{ brain_install_dir }}/{{ brain_compose_file }}"
+      - config
+      - -q
+  changed_when: false
+  when: brain_env_stat.stat.exists
+
+- name: Pull immutable container images
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --env-file
+      - "{{ brain_install_dir }}/.env"
+      - -f
+      - "{{ brain_install_dir }}/{{ brain_compose_file }}"
+      - pull
+      - --quiet
+  register: brain_pull_cmd
+  changed_when: false
+  when:
+    - brain_start_services | bool
+    - brain_pull_images | bool
+
+- name: Converge Company Brain Docker Compose stack
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - --env-file
+      - "{{ brain_install_dir }}/.env"
+      - -f
+      - "{{ brain_install_dir }}/{{ brain_compose_file }}"
+      - up
+      - -d
+      - --remove-orphans
+  register: brain_compose_up
+  changed_when: >-
+    ('Started' in (brain_compose_up.stderr | default(''))) or
+    ('Created' in (brain_compose_up.stderr | default(''))) or
+    ('Recreated' in (brain_compose_up.stderr | default('')))
+  when: brain_start_services | bool
+
+- name: Verify mcp-gateway loopback /healthz endpoint responds HTTP 200
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ brain_gateway_bind_port }}/healthz"
+    method: GET
+    status_code: 200
+    return_content: true
+    timeout: 5
+  register: brain_health_response
+  until: brain_health_response.status == 200
+  retries: "{{ brain_healthcheck_retries }}"
+  delay: "{{ brain_healthcheck_delay }}"
+  when:
+    - brain_start_services | bool
+    - brain_verify_healthcheck | bool

@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://company-brain-for-asso.local/schemas/organisation.schema.json",
+  "title": "Organisation",
+  "description": "Partenaire, prestataire, sponsor ou institution en relation avec l'association.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["id", "type", "niveau", "resume"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^organisation/[a-z0-9][a-z0-9-]*$",
+      "x-default-level": 1
+    },
+    "type": {
+      "type": "string",
+      "const": "organisation",
+      "x-default-level": 1
+    },
+    "niveau": {
+      "type": "integer",
+      "enum": [1, 2, 3],
+      "x-default-level": 1
+    },
+    "resume": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "nom": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "categorie": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "description_publique": {
+      "type": "string",
+      "x-default-level": 1
+    },
+    "statut": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "x-default-level": 1
+    },
+    "lieu": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "site_web": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "x-default-level": 1
+    },
+    "projets": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^projet/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 1
+    },
+    "evenements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^evenement/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 1
+    },
+    "responsable": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+          }
+        }
+      ],
+      "x-default-level": 2
+    },
+    "pole": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 2
+    },
+    "personnes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^decision/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(personne|organisation|evenement|projet|reunion|decision|contribution|note)/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "taches": {
+      "type": "array",
+      "items": {
+        "type": ["string", "object"]
+      },
+      "x-default-level": 2
+    },
+    "contrat": {
+      "type": ["string", "object"],
+      "x-default-level": 3
+    },
+    "conditions": {
+      "type": ["string", "array"],
+      "x-default-level": 3
+    },
+    "arbitrage": {
+      "type": ["string", "array"],
+      "x-default-level": 3
+    },
+    "confidentiel": {
+      "type": ["boolean", "string"],
+      "x-default-level": 3
+    }
+  }
+}

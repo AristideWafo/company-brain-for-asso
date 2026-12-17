@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://company-brain-for-asso.local/schemas/projet.schema.json",
+  "title": "Projet",
+  "description": "Projet ou chantier associatif suivi par jalons et tâches multi-niveaux.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["id", "type", "niveau", "resume"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^projet/[a-z0-9][a-z0-9-]*$",
+      "x-default-level": 1
+    },
+    "type": {
+      "type": "string",
+      "const": "projet",
+      "x-default-level": 1
+    },
+    "niveau": {
+      "type": "integer",
+      "enum": [1, 2, 3],
+      "x-default-level": 1
+    },
+    "resume": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "titre": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "statut": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "x-default-level": 1
+    },
+    "date_fin": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "x-default-level": 1
+    },
+    "lieu": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "partenaires": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^organisation/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 1
+    },
+    "description_publique": {
+      "type": "string",
+      "x-default-level": 1
+    },
+    "site_web": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 1
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "x-default-level": 1
+    },
+    "evenements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^evenement/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 1
+    },
+    "organisateurs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "responsable": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+          }
+        }
+      ],
+      "x-default-level": 2
+    },
+    "pole": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 2
+    },
+    "logistique": {
+      "type": ["string", "array", "object"],
+      "x-default-level": 2
+    },
+    "communication": {
+      "type": ["string", "array", "object"],
+      "x-default-level": 2
+    },
+    "taches": {
+      "type": "array",
+      "items": {
+        "type": ["string", "object"]
+      },
+      "x-default-level": 2
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^decision/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "echeance": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "x-default-level": 2
+    },
+    "objectifs": {
+      "type": ["string", "array"],
+      "x-default-level": 2
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(personne|organisation|evenement|projet|reunion|decision|contribution|note)/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "personnes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^personne/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "organisations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^organisation/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 2
+    },
+    "budget": {
+      "type": ["number", "object"],
+      "x-default-level": 3
+    },
+    "devise": {
+      "type": "string",
+      "minLength": 1,
+      "x-default-level": 3
+    },
+    "montant": {
+      "type": "number",
+      "minimum": 0,
+      "x-default-level": 3
+    },
+    "contrat": {
+      "type": ["string", "object"],
+      "x-default-level": 3
+    },
+    "arbitrage": {
+      "type": ["string", "array"],
+      "x-default-level": 3
+    },
+    "partenaires_non_signes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^organisation/[a-z0-9][a-z0-9-]*$"
+      },
+      "x-default-level": 3
+    },
+    "conditions": {
+      "type": ["string", "array"],
+      "x-default-level": 3
+    },
+    "confidentiel": {
+      "type": ["boolean", "string"],
+      "x-default-level": 3
+    }
+  }
+}

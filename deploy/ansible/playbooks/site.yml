@@ -1,0 +1,7 @@
+---
+- name: Provision and converge Company Brain for Asso host
+  hosts: "{{ brain_target_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  roles:
+    - role: ../roles/brain_host

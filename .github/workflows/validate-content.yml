@@ -1,0 +1,201 @@
+name: Validate Content & Stale PR Governance
+
+# ==============================================================================
+# Reusable workflow for association content repositories (`brain-n1`, `brain-n2`,
+# `brain-n3`).
+#
+# Example usage in `mon-asso/brain-n2/.github/workflows/validate.yml`:
+#
+#   name: Brain Content Check
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#     schedule:
+#       - cron: "0 6 * * *"
+#   jobs:
+#     brain-governance:
+#       uses: AristideWafo/company-brain-for-asso/.github/workflows/validate-content.yml@v0.1.0
+#       with:
+#         level: 2
+#         content_dir: "."
+# ==============================================================================
+
+on:
+  workflow_call:
+    inputs:
+      level:
+        description: "Security level of the calling content repository (1, 2, or 3)."
+        required: false
+        type: number
+        default: 0
+      content_dir:
+        description: "Directory containing Markdown entities in single-level mode."
+        required: false
+        type: string
+        default: "."
+      n1_dir:
+        description: "Optional path to level-1 content directory (downward cross-level link check)."
+        required: false
+        type: string
+        default: ""
+      n2_dir:
+        description: "Optional path to level-2 content directory (downward cross-level link check)."
+        required: false
+        type: string
+        default: ""
+      n3_dir:
+        description: "Optional path to level-3 content directory (multi-level validation)."
+        required: false
+        type: string
+        default: ""
+      allowed_email_domains:
+        description: "Comma-separated institutional email domains allowed by RGPD check."
+        required: false
+        type: string
+        default: ""
+      validator_ref:
+        description: "Trusted Git tag or ref of AristideWafo/company-brain-for-asso for brain-validate."
+        required: false
+        type: string
+        default: "v0.1.0"
+      enable_stale_close:
+        description: "Automatically close pull requests inactive for 7 days."
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      n1_dir:
+        description: "Level-1 directory to validate"
+        required: false
+        type: string
+        default: "testdata/n1"
+      n2_dir:
+        description: "Level-2 directory to validate"
+        required: false
+        type: string
+        default: "testdata/n2"
+      n3_dir:
+        description: "Level-3 directory to validate"
+        required: false
+        type: string
+        default: "testdata/n3"
+  schedule:
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-facets:
+    name: Validate YAML Schema, Links, Level Coherence & RGPD
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout content repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv & Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install local validator (engine repository only)
+        if: github.repository == 'AristideWafo/company-brain-for-asso'
+        run: uv sync --frozen
+
+      - name: Install trusted brain-validate CLI from upstream engine repository
+        if: github.repository != 'AristideWafo/company-brain-for-asso'
+        env:
+          VALIDATOR_REF: ${{ inputs.validator_ref || 'v0.1.0' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${VALIDATOR_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid validator_ref '${VALIDATOR_REF}'"
+            exit 1
+          fi
+          uv tool install --force "git+https://github.com/AristideWafo/company-brain-for-asso.git@${VALIDATOR_REF}"
+
+      - name: Execute brain-validate
+        env:
+          CALLER_REPO: ${{ github.repository }}
+          INPUT_LEVEL: ${{ inputs.level || 0 }}
+          INPUT_CONTENT_DIR: ${{ inputs.content_dir || '.' }}
+          INPUT_N1: ${{ inputs.n1_dir || '' }}
+          INPUT_N2: ${{ inputs.n2_dir || '' }}
+          INPUT_N3: ${{ inputs.n3_dir || '' }}
+          INPUT_ALLOWED_DOMAINS: ${{ inputs.allowed_email_domains || '' }}
+        run: |
+          set -euo pipefail
+          ARGS=()
+
+          if [ "${INPUT_LEVEL}" = "1" ] || [ "${INPUT_LEVEL}" = "2" ] || [ "${INPUT_LEVEL}" = "3" ]; then
+            # Support downward cross-level link checks (e.g., brain-n2 passing n1_dir, brain-n3 passing n1_dir & n2_dir)
+            if [ "${INPUT_LEVEL}" != "1" ] && [ -n "${INPUT_N1}" ]; then
+              ARGS+=(--n1 "${INPUT_N1}")
+            fi
+            if [ "${INPUT_LEVEL}" != "2" ] && [ -n "${INPUT_N2}" ]; then
+              ARGS+=(--n2 "${INPUT_N2}")
+            fi
+            if [ "${INPUT_LEVEL}" != "3" ] && [ -n "${INPUT_N3}" ]; then
+              ARGS+=(--n3 "${INPUT_N3}")
+            fi
+            ARGS+=("--n${INPUT_LEVEL}" "${INPUT_CONTENT_DIR}")
+          else
+            [ -n "${INPUT_N1}" ] && ARGS+=(--n1 "${INPUT_N1}")
+            [ -n "${INPUT_N2}" ] && ARGS+=(--n2 "${INPUT_N2}")
+            [ -n "${INPUT_N3}" ] && ARGS+=(--n3 "${INPUT_N3}")
+            if [ "${#ARGS[@]}" -eq 0 ] && [ "${CALLER_REPO}" = "AristideWafo/company-brain-for-asso" ] && [ -d "testdata/n1" ]; then
+              ARGS+=(--n1 testdata/n1 --n2 testdata/n2 --n3 testdata/n3)
+            fi
+          fi
+
+          if [ -n "${INPUT_ALLOWED_DOMAINS}" ]; then
+            IFS=',' read -ra DOMAINS <<< "${INPUT_ALLOWED_DOMAINS}"
+            for domain in "${DOMAINS[@]}"; do
+              trimmed="$(echo "${domain}" | xargs)"
+              [ -n "${trimmed}" ] && ARGS+=(--allow-email-domain "${trimmed}")
+            done
+          fi
+
+          if [ "${CALLER_REPO}" = "AristideWafo/company-brain-for-asso" ]; then
+            uv run brain-validate "${ARGS[@]}"
+          else
+            "${HOME}/.local/bin/brain-validate" "${ARGS[@]}"
+          fi
+
+  close-stale-prs:
+    name: Auto-close PRs inactive for 7 days
+    if: >-
+      github.repository != 'AristideWafo/company-brain-for-asso' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      inputs.enable_stale_close != false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Mark and close pull requests inactive for 7 days
+        uses: actions/stale@v9
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          # 5 days before stale warning + 2 days before auto-close = 7 days total inactivity
+          days-before-pr-stale: 5
+          days-before-pr-close: 2
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          stale-pr-label: "inactif"
+          stale-pr-message: >-
+            Cette proposition Company Brain n'a reçu aucune activité depuis 5 jours.
+            Conformément aux règles de gouvernance (fermeture automatique à 7 jours),
+            elle sera fermée sous 48 h sans validation ou commentaire du responsable de niveau.
+          close-pr-message: >-
+            Proposition fermée automatiquement après 7 jours d'inactivité afin d'éviter
+            l'engorgement du staging. Vous pouvez la rouvrir ou soumettre une nouvelle
+            proposition mise à jour à tout moment.
+          operations-per-run: 30
