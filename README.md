@@ -1,8 +1,8 @@
 # Company Brain for Asso
 
-Base de connaissances sécurisée et multi-niveaux conçue pour les associations (alumni, collectifs, réseaux étudiants ou professionnels). Chaque membre et ses agents IA (Claude, OpenCode, etc.) peuvent consulter et proposer des informations, selon leur niveau d'habilitation, via un point d'entrée unique : un **serveur MCP**.
+Base de connaissances sécurisée et multi-niveaux conçue pour les associations (alumni, collectifs, réseaux étudiants ou professionnels). Chaque membre et ses agents IA (Claude, OpenCode, etc.) peuvent consulter et proposer des informations, selon leur niveau d'habilitation, via un point d'entrée unique : un **serveur MCP** (complété par un récapitulatif e-mail hebdomadaire et un canal privé **WhatsApp Cloud API**).
 
-- **Statut** : conception — voir [PLAN.md](./PLAN.md)
+- **Statut** : `v1.0.0` (V0–V3 implémentés) — voir [PLAN.md](./PLAN.md) et [CHANGELOG.md](./CHANGELOG.md)
 - **Développement** : piloté par agents IA (AI-assisted engineering)
 - **Mainteneur** : Aristide WAFO
 
@@ -39,7 +39,7 @@ Trois cercles imbriqués : chaque niveau hérite des niveaux inférieurs.
 
 - **Niveau par défaut d'un nouveau fait : 3.** Le déclassement est une décision explicite, tracée par PR.
 - **Un résumé par facette** : le résumé de niveau 1 n'est jamais généré à partir de contenu de niveau 2 ou 3.
-- **Un agrégat** (total, moyenne, comptage) prend le niveau de sa donnée la plus sensible.
+- **Un agrégat** (total, moyenne, comptage) prend le niveau de sa donnée la plus sensible (`max(levels)`).
 - **Un lien** prend au minimum le niveau de ses deux extrémités.
 
 ---
@@ -47,14 +47,14 @@ Trois cercles imbriqués : chaque niveau hérite des niveaux inférieurs.
 ## Architecture
 
 ```text
-Claude / OpenCode / WhatsApp (V3)
+Claude / OpenCode / WhatsApp 1-to-1 (V3)
                │
-               │ OAuth (jeton 1 h, niveau = équipe GitHub)
+               │ OAuth GitHub (jeton 1 h) / Lien magique N1 / Webhook Meta signé
                ▼
        ┌───────────────┐
        │  mcp-gateway  │  outils : contexte, chercher, chronologie, lire, proposer
        └───────┬───────┘
-               │ ouvre uniquement les index ≤ niveau de l'utilisateur
+               │ ouvre uniquement les index ≤ niveau de l'utilisateur (:ro)
        ┌───────┴───────┬───────────────┐
        ▼               ▼               ▼
      n1.db           n2.db           n3.db    ← SQLite (entités, liens, FTS5, vecteurs)
@@ -64,15 +64,16 @@ Claude / OpenCode / WhatsApp (V3)
     repo-n1         repo-n2         repo-n3   ← Markdown + YAML, PR validées
 ```
 
-### Composants
+### Composants & 6 outils CLI
 
-| Composant | Rôle |
+| Composant / CLI | Rôle |
 | :--- | :--- |
-| `mcp-gateway` | Serveur MCP (Go ou FastMCP). Authentifie, détermine le niveau, interroge les index autorisés, fusionne les facettes, applique le budget de tokens, journalise les lectures. |
-| `indexer` | Reconstruit l'index SQLite d'un niveau à chaque merge sur son repo. |
-| `repo-n1/2/3` | Repos GitHub privés propres à chaque association déployée, un par niveau, contenant les fiches Markdown. |
-| `contacts` | Petite base chiffrée hors Git pour les coordonnées personnelles, référencées par `id`. |
-| `GitHub Projects` | Moteur de gestion des tâches ; l'indexeur rattache les tâches aux `projet/*`. |
+| `brain-validate` (`validator/`) | Validation JSON Schema des fiches YAML/Markdown, détection des liens cassés, cohérence inter-niveaux et blocage RGPD (e-mails / téléphones en clair). |
+| `brain-indexer` (`indexer/`) | Construction atomique de `n1.db`, `n2.db`, `n3.db` (FTS5 + embeddings vectoriels par niveau), synchronisation GitHub Projects et serveur webhook `/webhook/github`. |
+| `brain-gateway` (`gateway/`, `proposer/`, `staging_ai/`) | Serveur MCP FastMCP (HTTP/SSE & `stdio`). Authentifie (GitHub OAuth + lien magique N1), interroge les index autorisés en lecture seule (`:ro`), fusionne les facettes, propose des PR (`proposer` + `FactSplitter` V2) et journalise les accès. |
+| `brain-contacts` (`contacts/`) | Coffre-fort RGPD hors Git chiffré AES-256-GCM + HKDF avec index aveugles HMAC-SHA256 et effacement certifié (`brain-contacts erase`). |
+| `brain-digest` (`digest/`) | Prévisualisation et envoi SMTP du récapitulatif hebdomadaire strictement isolé par niveau (niveaux 2 et 3). |
+| `brain-whatsapp` (`whatsapp/`) | Connecteur officiel Meta WhatsApp Cloud API 1-to-1 (`/webhook/whatsapp`), filtre de périmètre, relances tâches « utility » et coupe-circuit budgétaire mensuel en euros. |
 
 ---
 
@@ -137,10 +138,10 @@ Des outils de haut niveau pour limiter les allers-retours et les tokens.
 | Outil | Renvoie |
 | :--- | :--- |
 | `contexte(entite, profondeur=1, budget=1500)` | La fiche fusionnée + résumés des voisins, en un appel |
-| `chercher(requete, types?, depuis?)` | Des `id` + résumés d'une ligne (recherche hybride plein texte + vecteurs) |
+| `chercher(requete, types?, depuis?)` | Des `id` + résumés d'une ligne (recherche hybride plein texte FTS5 + vecteurs RRF) |
 | `chronologie(cible, depuis?)` | Décisions, réunions et jalons d'un projet ou d'une personne, dans l'ordre |
 | `lire(id)` | Le document complet, en dernier recours |
-| `proposer(type, contenu)` | Crée une branche + PR dans le staging du niveau approprié |
+| `proposer(type, contenu)` | Découpe / valide sous garde-fou schéma et crée une branche + PR dans le niveau approprié |
 
 - **Ressources** : un `INDEX` par niveau (projets en cours, personnes clés, décisions récentes), stable et bien mis en cache.
 - **Stratégie de lecture recommandée pour les agents** : `INDEX` → `chercher` → `contexte` → `lire` seulement si nécessaire.
@@ -150,14 +151,13 @@ Des outils de haut niveau pour limiter les allers-retours et les tokens.
 ## Flux d'écriture
 
 ```text
-proposer() ──► branche + PR ──► CI : schéma YAML, liens cassés, détection de données perso
-                                  │
-                                  │ (V2) LLM léger : découpage en faits typés
-                                  ▼
-                         validation humaine (responsable du niveau)
-                                  │
-                                  ▼
-                         merge ──► webhook ──► réindexation ──► notification
+proposer() ──► FactSplitter (garde-fou schéma) ──► branche + PR ──► CI : YAML, liens, RGPD
+                                                                           │
+                                                                           ▼
+                                                        validation humaine + notif validateurs
+                                                                           │
+                                                                           ▼
+                                                        merge ──► webhook ──► réindexation ──► digest
 ```
 
 - Les validateurs sont les responsables de chaque niveau, pas le président seul.
@@ -169,7 +169,7 @@ proposer() ──► branche + PR ──► CI : schéma YAML, liens cassés, d�
 
 - **GitHub OAuth** ; le niveau est déterminé par l'appartenance aux équipes GitHub `niveau-1`, `niveau-2`, `niveau-3`.
 - **Jetons d'accès de 1 h**, niveau revérifié à chaque renouvellement : retirer quelqu'un d'une équipe révoque son accès au serveur et aux repos.
-- **Niveau 1** : connexion par lien magique e-mail envisagée pour les membres sans compte GitHub.
+- **Niveau 1** : connexion native par lien magique e-mail à usage unique (`contacts` + `gateway`) pour les membres sans compte GitHub.
 - **Journal d'audit** de chaque lecture : utilisateur, entité, niveau, horodatage.
 
 ---
@@ -178,17 +178,15 @@ proposer() ──► branche + PR ──► CI : schéma YAML, liens cassés, d�
 
 | Élément | Choix |
 | :--- | :--- |
-| Hébergement | Un VPS (ex. OVH, ~6–10 €/mois) |
-| Durcissement | `vps-secure` (Ansible) |
-| Provisionnement | Ansible |
-| Orchestration | Docker Compose : `caddy`, `mcp-gateway`, `indexer` |
-| TLS | Caddy (Let's Encrypt) |
-| Stockage | Fichiers SQLite sur volume (un par niveau) + base `contacts` chiffrée |
-| Embeddings | API externe (quelques centimes/mois) |
+| Hébergement | Un VPS dédié (Caddy) ou mutualisé (Traefik), ~6–10 €/mois |
+| Durcissement & Provisionnement | Ansible (`deploy/ansible/`) + conteneurs non-root `read_only: true`, `cap_drop: [ALL]` |
+| Orchestration | Docker Compose : `caddy` (ou Traefik externe), `mcp-gateway`, `indexer`, `whatsapp`, `mailpit` (bac à sable SMTP interne) |
+| Stockage | Volumes SQLite par niveau (`brain_db` monté `:ro` sur `mcp-gateway` et `whatsapp`) + coffre `brain_contacts` chiffré AES-256-GCM |
+| Embeddings | Fournisseur `local` hors-ligne par défaut ou API externe compatible OpenAI |
 | Secrets | `sops` + `age` |
-| Déploiement | GitHub Actions |
-| Sauvegardes | Repos Git + miroir ; sauvegarde chiffrée de `contacts` ; index reconstructibles |
-| Supervision | Healthcheck + alerte ; journal d'audit |
+| Déploiement | GitHub Actions (`ci.yml`, `validate-content.yml`, `release-and-deploy.yml`) |
+| Sauvegardes | Repos Git + miroir ; sauvegarde chiffrée de `contacts` et `audit` ; index SQLite reconstructibles |
+| Supervision | Healthchecks `/healthz`, journal d'audit JSONL, coupe-circuit budgétaire WhatsApp |
 
 ---
 
@@ -198,18 +196,30 @@ proposer() ──► branche + PR ──► CI : schéma YAML, liens cassés, d�
 .
 ├── README.md
 ├── PLAN.md
-├── gateway/               # serveur MCP
-├── indexer/               # construction des index SQLite
-├── schemas/               # schémas JSON des types et niveaux de champs
-├── templates/             # modèles : reunion, decision, evenement, personne…
+├── CHANGELOG.md
+├── VERSION
+├── schemas/               # schémas JSON des types et niveaux de champs (x-default-level)
+├── templates/             # modèles Markdown : reunion, decision, evenement, personne…
+├── validator/             # CLI brain-validate (YAML, liens, cohérence niveaux, RGPD)
+├── indexer/               # CLI brain-indexer (SQLite FTS5 + vecteurs + webhook GitHub)
+├── gateway/               # CLI brain-gateway (serveur MCP, OAuth GitHub & lien magique N1)
+├── contacts/              # CLI brain-contacts (coffre RGPD AES-256-GCM + HKDF + HMAC)
+├── proposer/              # création de branches/PR (local_git & GitHub REST) + métriques PR
+├── digest/                # CLI brain-digest (récapitulatif e-mail hebdomadaire par niveau)
+├── staging_ai/            # FactSplitter V2 sous garde-fou déterministe des schémas JSON
+├── whatsapp/              # CLI brain-whatsapp (Meta WhatsApp Cloud API 1-to-1 + budget EUR)
 ├── deploy/
-│   ├── ansible/           # provisionnement + durcissement
-│   ├── compose.yaml
-│   └── Caddyfile
+│   ├── ansible/           # provisionnement + durcissement VPS
+│   ├── compose.yaml       # stack autonome avec Caddy TLS + Mailpit interne
+│   ├── compose.traefik.yaml
+│   ├── Caddyfile
+│   └── .env.example
 ├── deployments/           # configurations d'instances (notes *.local.md hors Git)
-├── .github/workflows/     # CI (validation des fiches), CD (déploiement)
+├── .github/workflows/     # CI, validation des contenus, release GHCR & déploiement SSH
 └── docs/
-    ├── runbook.md         # redémarrer, révoquer un accès, restaurer
+    ├── runbook.md         # procédures d'exploitation, révocation, RGPD, digest, WhatsApp
+    ├── whatsapp-meta-verification.md
+    ├── rgpd/              # notice d'information aux membres & registre des traitements
     └── adr/               # décisions d'architecture
 ```
 
@@ -217,31 +227,31 @@ Les contenus d'une association déployée vivent dans trois repos privés sépar
 
 ---
 
-## Démarrage (à compléter)
+## Démarrage rapide
 
 ```bash
-# 1. Secrets
-sops -d deploy/secrets.enc.yaml > .env
+# 1. Déchiffrer les secrets d'instance
+sops -d deploy/secrets.enc.yaml > deploy/.env && chmod 600 deploy/.env
 
-# 2. Lancer en local
-docker compose -f deploy/compose.yaml up -d
+# 2. Démarrer la stack (ou compose.traefik.yaml sur VPS mutualisé)
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d
 
-# 3. Reconstruire les index
+# 3. Reconstruire les index SQLite
 docker compose exec indexer brain-indexer rebuild --all
 ```
 
-Connexion d'un client MCP : `https://brain.<domaine>/mcp` (OAuth).
+Connexion d'un client MCP : `https://brain.<domaine>/mcp` (OAuth GitHub ou lien magique N1).
 
 ---
 
-## RGPD
+## RGPD & Conformité WhatsApp
 
-- Les coordonnées personnelles sont hors Git, chiffrées, effaçables sur demande.
-- Information des membres sur le traitement et sur l'usage de LLM ; registre des traitements tenu par le bureau de l'association.
-- Pas de capture de messages de groupes sans consentement des participants.
+- Les coordonnées personnelles sont hors Git (`contacts.db` chiffré AES-256-GCM), effaçables sur demande via `brain-contacts erase`.
+- Modèles prêts à l'emploi pour l'association dans [`docs/rgpd/`](./docs/rgpd/) (`notice-information-membres.md`, `registre-traitements.md`).
+- Pas de capture de messages de groupes ni de bridges non officiels ; guide complet de vérification Meta Business et numéro dédié dans [`docs/whatsapp-meta-verification.md`](./docs/whatsapp-meta-verification.md).
 
 ## Exploitation
 
 - **Mainteneur** : Aristide WAFO.
-- **Binôme de secours** : chaque association déployant la solution désigne un binôme (savoir redémarrer, révoquer un accès, restaurer une sauvegarde).
-- Procédures dans `docs/runbook.md`.
+- **Binôme de secours** : chaque association déployant la solution désigne un binôme (savoir redémarrer, révoquer un accès, restaurer une sauvegarde, traiter une demande RGPD).
+- Procédures détaillées dans [`docs/runbook.md`](./docs/runbook.md).

@@ -14,19 +14,27 @@ _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+))(?![A-Za-z0-9._%+-])"
 )
 
-# French national phone format: 01..09 followed by 8 digits (spaces/dots/hyphens allowed on same line).
+_SEP = r"[ \t\u00a0\u202f.-]"
+
+# French national phone format: 01..09 followed by 8 digits (2-digit or 3-digit groupings,
+# including Unicode NBSP/narrow NBSP, dots, hyphens, or spaces on the same line).
 _FR_PHONE_RE = re.compile(
-    r"(?<![\dA-Za-zÀ-ÿ_./-])(0[1-9](?:[ \t.-]?\d{2}){4})(?![\dA-Za-zÀ-ÿ_/-])"
+    rf"(?<![\dA-Za-zÀ-ÿ_./-])("
+    rf"0[1-9](?:{_SEP}?\d{{2}}){{4}}"
+    rf"|0[1-9]\d{{2}}{_SEP}\d{{3}}{_SEP}\d{{3}}"
+    rf"|0[1-9]{_SEP}\d{{3}}{_SEP}\d{{3}}{_SEP}\d{{2}}"
+    rf")(?![\dA-Za-zÀ-ÿ_/-])"
 )
 
 # International phone format: +<cc> or 00<cc> followed by 7..12 digits (with optional (0)).
 _INTL_PHONE_RE = re.compile(
-    r"(?<![\dA-Za-zÀ-ÿ_./-])((?:\+|00[ \t.-]?)[1-9]\d{0,2}(?:[ \t.-]*\(0\))?(?:[ \t.-]*\d){7,12})(?![\dA-Za-zÀ-ÿ_/-])"
+    rf"(?<![\dA-Za-zÀ-ÿ_./-])((?:\+|00{_SEP}?)[1-9]\d{{0,2}}(?:{_SEP}*\(0\))?(?:{_SEP}*\d){{7,12}})(?![\dA-Za-zÀ-ÿ_/-])"
 )
 
-# IBAN format: 2 uppercase country letters + 2 check digits + grouped/compact BBAN on same line.
+# IBAN format: case-insensitive 2 country letters + 2 check digits + grouped/compact BBAN.
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}(?:[ \t-]?[A-Z0-9]{4}){2,7}(?:[ \t-]?[A-Z0-9]{1,4})?)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}(?:[ \t\u00a0\u202f-]?[A-Z0-9]{4}){2,7}(?:[ \t\u00a0\u202f-]?[A-Z0-9]{1,4})?)(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 
 
@@ -151,6 +159,8 @@ def _iter_frontmatter_strings(value: Any, prefix: str) -> Iterable[tuple[str, st
             yield from _iter_frontmatter_strings(item, f"{prefix}[{idx}]")
     elif isinstance(value, dict):
         for key, item in value.items():
+            if isinstance(key, str):
+                yield f"{prefix}.<key>", key
             yield from _iter_frontmatter_strings(item, f"{prefix}.{key}")
 
 

@@ -28,7 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--log-level",
-        default=os.environ.get("LOG_LEVEL", "INFO"),
+        type=str.upper,
+        default=os.environ.get("LOG_LEVEL", "INFO").upper(),
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging verbosity (default: INFO).",
     )
@@ -200,6 +201,7 @@ def _run_serve(args: argparse.Namespace) -> int:
             db_dir=Path(args.db_dir) if args.db_dir else base_cfg.db_dir,
             repo_dirs=repo_dirs,
             repo_names=base_cfg.repo_names,
+            github_org=base_cfg.github_org,
             git_pull_enabled=base_cfg.git_pull_enabled,
         )
         app = create_app(cfg)

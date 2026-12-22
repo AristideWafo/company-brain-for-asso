@@ -11,12 +11,16 @@ Par défaut (rôle Ansible `brain_host`), l'instance est installée dans `/opt/c
 | Élément | Chemin / Ressource | Rôle et isolation |
 | :--- | :--- | :--- |
 | Répertoire d'installation | `/opt/company-brain-for-asso` | Contient `compose.yaml`, `compose.traefik.yaml`, `Caddyfile` et `.env` (`chmod 600`) |
-| Stack VPS autonome (Caddy) | `compose.yaml` | Démarre `caddy` (TLS Let's Encrypt 80/443), `mcp-gateway` (`:8000`) et `indexer` (`:8001`) |
-| Stack VPS mutualisé (Traefik) | `compose.traefik.yaml` | Branche `mcp-gateway` et `indexer` (`/webhook/github`) sur le réseau externe `${TRAEFIK_NETWORK:-proxy}` |
-| Volume SQLite `brain_db` | `/data/db` (`n1.db`, `n2.db`, `n3.db`) | Monté en **lecture seule noyau (`:ro`)** dans `mcp-gateway` et en écriture (`:rw`) dans `indexer` |
+| Stack VPS autonome (Caddy) | `compose.yaml` | Démarre `caddy` (TLS Let's Encrypt 80/443), `mcp-gateway` (`:8000`), `indexer` (`:8001`), `whatsapp` (`:8002`) et `mailpit` (interne `:1025`) |
+| Stack VPS mutualisé (Traefik) | `compose.traefik.yaml` | Branche `mcp-gateway`, `indexer` (`/webhook/github`) et `whatsapp` (`/webhook/whatsapp`) sur `${TRAEFIK_NETWORK:-proxy}` (`mailpit` reste 100 % interne) |
+| Volume SQLite `brain_db` | `/data/db` (`n1.db`, `n2.db`, `n3.db`) | Monté en **lecture seule noyau (`:ro`)** dans `mcp-gateway` et `whatsapp`, et en écriture (`:rw`) uniquement dans `indexer` |
 | Volume Git `brain_repos` | `/data/repos/brain-n1..3` | Clones locaux des 3 dépôts privés de contenu, monté uniquement dans `indexer` |
+| Volume RGPD `brain_contacts` | `/data/contacts/contacts.db` | Coffre-fort chiffré AES-256-GCM + HKDF hors Git (`:rw` sur `mcp-gateway` pour consommation des liens magiques N1, `:ro` sur `whatsapp`) |
+| Volume Staging `brain_staging` | `/data/staging` | Dépôts de staging Git locaux pour `proposer` (`PROPOSER_BACKEND=local_git`) |
+| Volume WhatsApp `brain_whatsapp` | `/data/whatsapp/ledger.db` | Registre comptable SQLite et coupe-circuit budgétaire mensuel WhatsApp |
 | Volume d'audit `brain_audit` | `/data/audit/audit.jsonl` | Journal JSONL append-only de toutes les lectures MCP (`user`, `level`, `action`, `target`, `timestamp`) |
 | Sonde locale `/healthz` | `http://127.0.0.1:18000/healthz` | Port loopback local (`GATEWAY_BIND_PORT`) identique en mode Caddy et Traefik |
+| Bac à sable SMTP `mailpit` | `http://127.0.0.1:18025` | Interface Web loopback locale (tunnel SSH uniquement, jamais exposée sur Internet ni Traefik) |
 
 > **Convention dans les commandes ci-dessous** :
 > Définissez la variable `COMPOSE_FILE` selon votre mode d'hébergement :
@@ -48,8 +52,12 @@ curl -fsS http://127.0.0.1:${GATEWAY_BIND_PORT:-18000}/healthz && echo
 docker compose --env-file .env -f "${COMPOSE_FILE}" exec indexer \
   python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8001/healthz').read().decode())"
 
-# 4. Consulter les 100 dernières lignes de journaux
-docker compose --env-file .env -f "${COMPOSE_FILE}" logs --tail=100 mcp-gateway indexer
+# 4. Sonde de santé interne du connecteur WhatsApp Cloud API
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec whatsapp \
+  python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8002/healthz').read().decode())"
+
+# 5. Consulter les 100 dernières lignes de journaux
+docker compose --env-file .env -f "${COMPOSE_FILE}" logs --tail=100 mcp-gateway indexer whatsapp
 ```
 
 ### Redémarrer proprement les services
@@ -61,8 +69,8 @@ export COMPOSE_FILE=compose.yaml  # ou compose.traefik.yaml
 # Valider la configuration avant tout redémarrage
 docker compose --env-file .env -f "${COMPOSE_FILE}" config -q
 
-# Redémarrer le gateway MCP et l'indexeur
-docker compose --env-file .env -f "${COMPOSE_FILE}" restart mcp-gateway indexer
+# Redémarrer le gateway MCP, l'indexeur et le connecteur WhatsApp
+docker compose --env-file .env -f "${COMPOSE_FILE}" restart mcp-gateway indexer whatsapp
 
 # Vérifier le retour au vert
 curl -fsS http://127.0.0.1:${GATEWAY_BIND_PORT:-18000}/healthz && echo
@@ -72,9 +80,9 @@ curl -fsS http://127.0.0.1:${GATEWAY_BIND_PORT:-18000}/healthz && echo
 
 ## 2. Révoquer un accès en urgence (< 5 minutes)
 
-L'architecture utilise des jetons JWT signés HMAC-SHA256 d'une durée de vie maximale de **1 heure (3600 s)**, liés à l'appartenance aux équipes GitHub `niveau-1`, `niveau-2`, `niveau-3`.
+L'architecture utilise des jetons JWT signés HMAC-SHA256 d'une durée de vie maximale de **1 heure (3600 s)**, liés à l'appartenance aux équipes GitHub `niveau-1`, `niveau-2`, `niveau-3` (ou à un lien magique Niveau 1 issu de `contacts.db`).
 
-- **Cas standard (départ planifié)** : retirer le membre de l'équipe GitHub suffit — son accès expire automatiquement en moins d'1 h.
+- **Cas standard (départ planifié)** : retirer le membre de l'équipe GitHub (et effacer son entrée `contacts` via `brain-contacts erase`, voir section 6) suffit — son accès expire automatiquement en moins d'1 h.
 - **Cas d'urgence (< 5 min, compromission de poste ou départ sensible du bureau exécutif N3)** : suivez les 3 étapes ci-dessous pour couper **instantanément** tout jeton actif en cours de validité.
 
 ### Étape A — Retirer les droits dans l'organisation GitHub (1 min)
@@ -110,7 +118,7 @@ docker compose --env-file .env -f "${COMPOSE_FILE}" up -d --force-recreate mcp-g
 curl -fsS http://127.0.0.1:${GATEWAY_BIND_PORT:-18000}/healthz && echo
 ```
 
-> Tous les clients MCP connectés reçoivent immédiatement `HTTP 401 Invalid or expired credentials` : seuls les membres toujours présents dans `niveau-1/2/3` peuvent ré-obtenir un jeton via OAuth GitHub.
+> Tous les clients MCP connectés reçoivent immédiatement `HTTP 401 Invalid or expired credentials` : seuls les membres toujours autorisés peuvent ré-obtenir un jeton.
 
 ### Étape C — Vérifier le journal d'audit des lectures (1 min)
 
@@ -132,7 +140,7 @@ if p.exists():
 
 ## 3. Reconstruire les index SQLite (`n1.db`, `n2.db`, `n3.db`)
 
-Les bases SQLite sont purement dérivées des dépôts Git `brain-n1`, `brain-n2`, `brain-n3`. L'indexeur construit chaque base dans un fichier temporaire puis effectue un remplacement atomique (`os.replace`), **sans interrompre** les lectures en cours sur `mcp-gateway`.
+Les bases SQLite sont purement dérivées des dépôts Git `brain-n1`, `brain-n2`, `brain-n3`. L'indexeur construit chaque base (entités, graphe, index plein texte FTS5 et embeddings vectoriels du niveau) dans un fichier temporaire puis effectue un remplacement atomique (`os.replace`), **sans interrompre** les lectures en cours sur `mcp-gateway` ni `whatsapp`.
 
 ### Initialisation (premier déploiement) des clones Git dans le volume `brain_repos`
 
@@ -177,7 +185,7 @@ for lvl in 1 2 3; do
     git -C "/data/repos/brain-n${lvl}" pull --ff-only
 done
 
-# 2. Reconstruire atomiquement les 3 index SQLite FTS5 (+ tâches GitHub Projects si configurées)
+# 2. Reconstruire atomiquement les 3 index SQLite FTS5 + vecteurs (+ tâches GitHub Projects si configurées)
 docker compose --env-file .env -f "${COMPOSE_FILE}" exec indexer \
   brain-indexer rebuild --all
 
@@ -192,12 +200,12 @@ docker compose --env-file .env -f "${COMPOSE_FILE}" exec indexer \
 
 Chaque release publie une image Docker immuable taguée SemVer : `ghcr.io/aristidewafo/company-brain-for-asso:<version>`. Ne déployez **jamais** le tag mutable `:latest` en production afin de garantir un retour arrière déterministe.
 
-### Déployer une nouvelle version (ex. `0.2.0`)
+### Déployer une nouvelle version (ex. `1.0.0`)
 
 ```bash
 cd /opt/company-brain-for-asso
 export COMPOSE_FILE=compose.yaml  # ou compose.traefik.yaml
-TARGET_VERSION="0.2.0"
+TARGET_VERSION="1.0.0"
 
 cp -p .env .env.previous
 sed -i.tmp "s|^BRAIN_IMAGE=.*|BRAIN_IMAGE=ghcr.io/aristidewafo/company-brain-for-asso:${TARGET_VERSION}|" .env && rm -f .env.tmp
@@ -232,8 +240,8 @@ curl -fsS http://127.0.0.1:${GATEWAY_BIND_PORT:-18000}/healthz && echo
 
 1. **Contenus `brain-n1`, `brain-n2`, `brain-n3`** : GitHub est l'hébergeur primaire ; conservez un miroir Git chiffré hebdomadaire (`git clone --mirror`).
 2. **Secrets d'instance (`secrets.enc.yaml`)** : chiffrés avec **`sops` + `age`**. La clé privée `age` (`keys.txt`) doit être détenue dans le coffre de mots de passe partagé entre le mainteneur et le binôme de secours de l'association.
-3. **Journal d'audit (`/data/audit/audit.jsonl`)** : archivez-le périodiquement pour la traçabilité des accès.
-4. **Base `contacts` hors Git (V1+ RGPD)** : fichier chiffré séparé, sauvegardé sous forme chiffrée `age` et purged lors d'une demande d'effacement RGPD.
+3. **Journal d'audit (`/data/audit/audit.jsonl`) et registre WhatsApp (`/data/whatsapp/ledger.db`)** : archivez-les périodiquement pour la traçabilité des accès et des coûts.
+4. **Base `contacts` hors Git (`/data/contacts/contacts.db`)** : déjà chiffrée au repos (AES-256-GCM + HKDF via `BRAIN_CONTACTS_MASTER_KEY`), sauvegardée sous forme d'archive `age` à durée de rétention bornée (pensez à régénérer la sauvegarde après un effacement RGPD).
 5. **Bases SQLite (`n1.db`, `n2.db`, `n3.db`)** : **éphémères / dérivées** — il est inutile de les sauvegarder, `brain-indexer rebuild --all` les régénère en quelques secondes.
 
 ### Chiffrer / Déchiffrer les secrets avec `sops + age`
@@ -252,7 +260,7 @@ SOPS_AGE_KEY_FILE=/root/.config/sops/age/keys.txt \
 chmod 600 /opt/company-brain-for-asso/.env
 ```
 
-### Créer une archive de sauvegarde chiffrée (journaux d'audit + miroirs Git)
+### Créer une archive de sauvegarde chiffrée (journaux d'audit, contacts + miroirs Git)
 
 ```bash
 cd /opt/company-brain-for-asso
@@ -261,9 +269,11 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="/opt/company-brain-for-asso/backups/${STAMP}"
 install -d -m 0700 "${BACKUP_DIR}"
 
-# 1. Copier le journal d'audit JSONL depuis le volume brain_audit
+# 1. Copier le journal d'audit JSONL et le coffre chiffré contacts.db
 docker compose --env-file .env -f "${COMPOSE_FILE}" cp \
   mcp-gateway:/data/audit/audit.jsonl "${BACKUP_DIR}/audit.jsonl" || true
+docker compose --env-file .env -f "${COMPOSE_FILE}" cp \
+  mcp-gateway:/data/contacts/contacts.db "${BACKUP_DIR}/contacts.db" || true
 
 # 2. Sauvegarder les bundles Git complets des 3 niveaux depuis brain_repos
 for lvl in 1 2 3; do
@@ -309,3 +319,84 @@ rm -rf "${BACKUP_DIR}"
    curl -fsS http://127.0.0.1:18000/healthz && echo
    ```
 4. **Basculer l'enregistrement DNS** `A` / `AAAA` de `BRAIN_HOSTNAME` vers l'IP du nouveau VPS (Caddy ou Traefik émet automatiquement le certificat TLS Let's Encrypt).
+
+---
+
+## 6. Opérations RGPD (`brain-contacts`), Récapitulatif hebdomadaire (`brain-digest`) & Budget WhatsApp (`brain-whatsapp`)
+
+### 6.1 Gérer les contacts chiffrés et exécuter un droit à l'effacement RGPD (`brain-contacts erase`)
+
+Aucune coordonnée personnelle (e-mail, téléphone WhatsApp) ne figure dans Git : tout est chiffré dans `/data/contacts/contacts.db` (AES-256-GCM + HKDF-SHA256 + index aveugles HMAC-SHA256). Les modèles réglementaires de l'association sont disponibles dans `docs/rgpd/notice-information-membres.md` et `docs/rgpd/registre-traitements.md`.
+
+```bash
+cd /opt/company-brain-for-asso
+export COMPOSE_FILE=compose.yaml  # ou compose.traefik.yaml
+
+# 1. Enregistrer ou mettre à jour un membre (avec consentements explicites digest / WhatsApp)
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-contacts upsert \
+    --id personne/camille-durand \
+    --level 2 \
+    --name "Camille Durand" \
+    --email "camille.durand@example.org" \
+    --whatsapp "+33612345678" \
+    --digest-opt-in \
+    --whatsapp-opt-in \
+    --consent-source "adhesion-2026"
+
+# 2. Consulter une fiche ou lister le coffre
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-contacts get --id personne/camille-durand
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-contacts list
+
+# 3. Exécuter une demande d'effacement RGPD (supprime les coordonnées, révoque les liens magiques,
+#    journalise uniquement un récépissé anonymisé SHA-256 sans PII, et compacte la base par VACUUM)
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-contacts erase --id personne/camille-durand --reason rgpd_request --json
+```
+
+> Après un effacement RGPD, créez une nouvelle sauvegarde chiffrée (section 5) et purgez les archives `contacts.db` antérieures arrivées à échéance conformément au délai annoncé dans `docs/rgpd/registre-traitements.md`.
+
+### 6.2 Prévisualiser et envoyer le récapitulatif hebdomadaire isolé par niveau (`brain-digest`)
+
+Le générateur `brain-digest` n'ouvre **jamais** une base supérieure au niveau demandé (`n2.db` uniquement pour le récap niveau 2, `n3.db` pour le récap niveau 3) et n'exploite que du contenu validé et mergé.
+
+```bash
+cd /opt/company-brain-for-asso
+export COMPOSE_FILE=compose.yaml  # ou compose.traefik.yaml
+
+# 1. Prévisualiser en Markdown (sans envoi SMTP) le récapitulatif Niveau 2 des 7 derniers jours
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-digest preview --level 2 --db-dir /data/db
+
+# 2. Envoyer les récapitulatifs hebdomadaires Niveau 2 et Niveau 3 aux membres ayant opt-in
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-digest send --level 2 --db-dir /data/db --contacts-db /data/contacts/contacts.db
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec mcp-gateway \
+  brain-digest send --level 3 --db-dir /data/db --contacts-db /data/contacts/contacts.db
+```
+
+> **Vérification locale via le bac à sable Mailpit** : tant que `SMTP_HOST=mailpit` est actif, aucun e-mail ne sort sur Internet. Ouvrez un tunnel SSH depuis votre poste (`ssh -L 18025:127.0.0.1:18025 user@vps`) puis consultez `http://127.0.0.1:18025` pour inspecter les notifications PR, liens magiques et récapitulatifs.
+
+### 6.3 Superviser le budget WhatsApp V3 et les relances (`brain-whatsapp budget-status`)
+
+Le service `whatsapp` (voir `docs/whatsapp-meta-verification.md` pour la vérification Meta Business) applique un coupe-circuit automatique dès que la dépense mensuelle atteint `WHATSAPP_MONTHLY_BUDGET_EUR` (par défaut `15.0` €).
+
+```bash
+cd /opt/company-brain-for-asso
+export COMPOSE_FILE=compose.yaml  # ou compose.traefik.yaml
+
+# 1. Consulter la consommation mensuelle et l'état du coupe-circuit budgétaire
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec whatsapp \
+  brain-whatsapp budget-status
+
+# 2. Sortie JSON structurée pour supervision / alerte cron
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec whatsapp \
+  brain-whatsapp budget-status --json
+
+# 3. Déclencher les relances proactives sur les tâches arrivant à échéance sous 7 jours
+#    (templates Meta "utility" approuvés, filtrés strictement selon le niveau du responsable)
+docker compose --env-file .env -f "${COMPOSE_FILE}" exec whatsapp \
+  brain-whatsapp send-reminders --horizon-days 7
+```

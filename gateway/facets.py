@@ -1,4 +1,4 @@
-"""Facet merging, safe FTS5 search, graph traversal, chronology, and token budget."""
+"""Facet merging, safe hybrid FTS5 + vector RRF search, graph traversal, chronology, and token budget."""
 
 from __future__ import annotations
 
@@ -9,16 +9,29 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from gateway.db import LevelDBPool
+from indexer.embeddings import (
+    LocalHashedNGramEmbeddingProvider,
+    get_embedding_provider_from_env,
+    search_vectors_in_conn,
+)
 
 TIMELINE_ENTITY_TYPES: frozenset[str] = frozenset(
     {"decision", "reunion", "evenement", "contribution", "note"}
 )
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+_ALPHA_SEMANTIC_TOKEN_RE = re.compile(r"[^\W\d_]{3,}", flags=re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _MIN_BUDGET_TOKENS = 150
 _MAX_SEARCH_LIMIT = 100
 _MAX_DEPTH = 2
+_RRF_K = 60
+_RRF_FTS_WEIGHT = 1.0
+_RRF_VEC_WEIGHT = 0.85
+_VECTOR_MIN_SCORE = 0.14
+_DEFAULT_LOCAL_EMBEDDING_MODEL = "local-hashed-ngram-v1"
 
 
 def not_found_response(target: str) -> dict[str, Any]:
@@ -307,6 +320,103 @@ def get_index(db_dir: Path | str, user_level: int) -> str:
         return "\n\n".join(sections)
 
 
+def _has_entity_embeddings(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entity_embeddings'"
+    ).fetchone()
+    if row is None:
+        return False
+    return conn.execute("SELECT 1 FROM entity_embeddings LIMIT 1").fetchone() is not None
+
+
+def _get_meta_value(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    if row is None or row["value"] is None:
+        return None
+    val = str(row["value"]).strip()
+    return val or None
+
+
+def _is_local_ngram_model(model_name: str) -> bool:
+    return model_name == _DEFAULT_LOCAL_EMBEDDING_MODEL or model_name.startswith(
+        f"{_DEFAULT_LOCAL_EMBEDDING_MODEL}-"
+    )
+
+
+def _resolve_local_model_dim(model_name: str, conn: sqlite3.Connection, default_dim: int = 256) -> int:
+    prefix = f"{_DEFAULT_LOCAL_EMBEDDING_MODEL}-"
+    if model_name.startswith(prefix):
+        raw_suffix = model_name[len(prefix) :]
+        if raw_suffix.isdigit() and int(raw_suffix) > 0:
+            return int(raw_suffix)
+
+    meta_dim = _get_meta_value(conn, "embedding_dim")
+    if meta_dim and meta_dim.isdigit() and int(meta_dim) > 0:
+        return int(meta_dim)
+
+    row = conn.execute("SELECT dim FROM entity_embeddings LIMIT 1").fetchone()
+    if row is not None and isinstance(row["dim"], int) and row["dim"] > 0:
+        return int(row["dim"])
+    return default_dim
+
+
+def _build_query_vectors(
+    vector_targets: list[tuple[sqlite3.Connection, str]],
+    query: str,
+) -> dict[str, list[float]]:
+    """Embed ``query`` once per distinct compatible embedding model (graceful fallback on errors)."""
+    if not vector_targets:
+        return {}
+
+    try:
+        env_provider = get_embedding_provider_from_env()
+    except (ValueError, TypeError, OSError, RuntimeError):
+        env_provider = None
+
+    query_vecs: dict[str, list[float]] = {}
+    local_vecs_by_dim: dict[int, list[float]] = {}
+
+    for conn, db_model in vector_targets:
+        if db_model in query_vecs:
+            continue
+
+        if _is_local_ngram_model(db_model) and not _ALPHA_SEMANTIC_TOKEN_RE.search(query):
+            # Hashed character n-gram vectors cannot represent bare numeric/symbol queries
+            # (e.g. "3 000") and can cause blake2b bucket collisions with unrelated French words.
+            continue
+
+        if env_provider is not None and env_provider.model_name == db_model:
+            try:
+                embedded = env_provider.embed_texts([query])
+                if embedded and embedded[0]:
+                    query_vecs[db_model] = embedded[0]
+                    if isinstance(env_provider, LocalHashedNGramEmbeddingProvider):
+                        local_vecs_by_dim[env_provider.dim] = embedded[0]
+            except (ValueError, TypeError, httpx.HTTPError, OSError, RuntimeError):
+                continue
+            continue
+
+        if _is_local_ngram_model(db_model):
+            target_dim = _resolve_local_model_dim(db_model, conn)
+            if target_dim not in local_vecs_by_dim:
+                if (
+                    isinstance(env_provider, LocalHashedNGramEmbeddingProvider)
+                    and env_provider.dim == target_dim
+                ):
+                    provider = env_provider
+                else:
+                    provider = LocalHashedNGramEmbeddingProvider(dim=target_dim)
+                try:
+                    embedded = provider.embed_texts([query])
+                    if embedded and embedded[0]:
+                        local_vecs_by_dim[target_dim] = embedded[0]
+                except (ValueError, TypeError, OSError, RuntimeError):
+                    continue
+            query_vecs[db_model] = local_vecs_by_dim[target_dim]
+
+    return query_vecs
+
+
 def chercher(
     db_dir: Path | str,
     user_level: int,
@@ -315,9 +425,10 @@ def chercher(
     depuis: str | None = None,
     limite: int = 20,
 ) -> dict[str, Any]:
-    """Search authorized levels via sanitized FTS5 (with LIKE fallback) and deduplicate by entity id."""
+    """Search authorized levels via hybrid FTS5 (with LIKE fallback) + vector cosine RRF."""
     with LevelDBPool(db_dir, user_level) as pool:
         clamped_limit = max(1, min(int(limite), _MAX_SEARCH_LIMIT))
+        per_level_limit = clamped_limit * 3
         clean_types = [t for t in types if isinstance(t, str) and t.strip()] if types else []
         clean_depuis = depuis.strip() if isinstance(depuis, str) and depuis.strip() else None
         stripped_query = requete.strip()
@@ -344,6 +455,10 @@ def chercher(
             filter_params.append(clean_depuis)
 
         matched_scores: dict[str, float] = {}
+        fts_best_scores: dict[str, tuple[float, int]] = {}
+        vector_targets: list[tuple[sqlite3.Connection, str]] = []
+        seq_counter = 0
+
         for conn in pool.connections():
             rows: list[sqlite3.Row]
             if stripped_query and fts_expr is not None:
@@ -356,7 +471,7 @@ def chercher(
                     "ORDER BY score ASC, e.date DESC, e.id ASC "
                     "LIMIT ?"
                 )
-                params: list[Any] = [fts_expr, *filter_params, clamped_limit * 3]
+                params: list[Any] = [fts_expr, *filter_params, per_level_limit]
                 rows = conn.execute(sql, params).fetchall()
             elif stripped_query:
                 like_pat = f"%{_escape_like(stripped_query)}%"
@@ -373,7 +488,15 @@ def chercher(
                     "ORDER BY e.date DESC, e.id ASC "
                     "LIMIT ?"
                 )
-                params = [like_pat, like_pat, like_pat, like_pat, like_pat, *filter_params, clamped_limit * 3]
+                params = [
+                    like_pat,
+                    like_pat,
+                    like_pat,
+                    like_pat,
+                    like_pat,
+                    *filter_params,
+                    per_level_limit,
+                ]
                 rows = conn.execute(sql, params).fetchall()
             else:
                 where_sql = f"WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
@@ -383,14 +506,65 @@ def chercher(
                     "ORDER BY e.date DESC, e.id ASC "
                     "LIMIT ?"
                 )
-                params = [*filter_params, clamped_limit * 3]
+                params = [*filter_params, per_level_limit]
                 rows = conn.execute(sql, params).fetchall()
 
             for row in rows:
                 eid = row["id"]
                 score = float(row["score"])
-                if eid not in matched_scores or score < matched_scores[eid]:
+                if stripped_query:
+                    prev = fts_best_scores.get(eid)
+                    if prev is None or score < prev[0]:
+                        fts_best_scores[eid] = (score, seq_counter)
+                    seq_counter += 1
+                elif eid not in matched_scores or score < matched_scores[eid]:
                     matched_scores[eid] = score
+
+            if stripped_query and _has_entity_embeddings(conn):
+                db_model = _get_meta_value(conn, "embedding_model") or _DEFAULT_LOCAL_EMBEDDING_MODEL
+                vector_targets.append((conn, db_model))
+
+        if stripped_query:
+            vec_best_scores: dict[str, float] = {}
+            if vector_targets:
+                query_vecs = _build_query_vectors(vector_targets, stripped_query)
+                for conn, db_model in vector_targets:
+                    query_vec = query_vecs.get(db_model)
+                    if query_vec is None:
+                        continue
+                    vec_hits = search_vectors_in_conn(
+                        conn,
+                        query_vec,
+                        model_name=db_model,
+                        types=clean_types or None,
+                        depuis=clean_depuis,
+                        min_score=_VECTOR_MIN_SCORE,
+                        limit=per_level_limit,
+                    )
+                    for eid, sim in vec_hits:
+                        if eid not in vec_best_scores or sim > vec_best_scores[eid]:
+                            vec_best_scores[eid] = sim
+
+            rrf_scores: dict[str, float] = {}
+            fts_ranked = sorted(
+                fts_best_scores.items(),
+                key=lambda item: (item[1][0], item[1][1], item[0]),
+            )
+            for fts_rank, (eid, _) in enumerate(fts_ranked):
+                rrf_scores[eid] = rrf_scores.get(eid, 0.0) + (
+                    _RRF_FTS_WEIGHT / (_RRF_K + fts_rank)
+                )
+
+            vec_ranked = sorted(
+                vec_best_scores.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+            for vec_rank, (eid, _) in enumerate(vec_ranked):
+                rrf_scores[eid] = rrf_scores.get(eid, 0.0) + (
+                    _RRF_VEC_WEIGHT / (_RRF_K + vec_rank)
+                )
+
+            matched_scores = {eid: -score for eid, score in rrf_scores.items()}
 
         hits: list[dict[str, Any]] = []
         for eid, best_score in matched_scores.items():

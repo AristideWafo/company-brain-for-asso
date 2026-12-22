@@ -141,4 +141,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(
     body_md,
     frontmatter_text
 );
+
+CREATE TABLE IF NOT EXISTS entity_embeddings (
+    id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL CHECK (dim > 0),
+    vector_blob BLOB NOT NULL
+);
 """

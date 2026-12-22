@@ -48,10 +48,18 @@ class AuditLogger:
             "target": safe_target,
             "status": status,
         }
-        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        line_bytes = (
+            json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
         with self._lock:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.log_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
+            fd = os.open(
+                self.log_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            try:
+                os.write(fd, line_bytes)
+            finally:
+                os.close(fd)
         return record

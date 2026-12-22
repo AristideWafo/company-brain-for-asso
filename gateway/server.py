@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import html
+import json
+import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlencode
+from typing import Any, cast
+from urllib.parse import quote, urlencode
 
 import anyio
 import httpx
@@ -19,10 +22,13 @@ from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from gateway.audit import AuditLogger, resolve_audit_log_path
+from contacts.magic_link import MagicLinkError, MagicLinkManager
+from contacts.store import ContactsVault
+from digest.mailer import Mailer, MailerError, SMTPConfig
+from gateway.audit import AuditLogger, AuditStatus, resolve_audit_log_path
 from gateway.auth import (
     JWT_TTL_SECONDS,
     AuthError,
@@ -40,9 +46,22 @@ from gateway.auth import (
     verify_oauth_state,
 )
 from gateway.facets import chercher, chronologie, contexte, get_index, lire
+from proposer.backends import (
+    DEFAULT_REPO_NAMES,
+    GitHubPRBackend,
+    LocalGitPRBackend,
+    PRStagingBackend,
+)
+from proposer.service import ProposalService
+from staging_ai.splitter import FactSplitter, PIIBlockedError, get_llm_provider_from_env
+
+logger = logging.getLogger(__name__)
 
 _OAUTH_NONCE_COOKIE = "brain_oauth_nonce"
 VALID_AUTH_MODES: frozenset[str] = frozenset({"github", "static", "hybrid"})
+VALID_PROPOSER_BACKENDS: frozenset[str] = frozenset({"local_git", "github"})
+_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
 _PUBLIC_PATHS: frozenset[str] = frozenset(
     {
@@ -50,8 +69,47 @@ _PUBLIC_PATHS: frozenset[str] = frozenset(
         "/oauth/github/login",
         "/oauth/github/callback",
         "/oauth/token",
+        "/oauth/magic-link/request",
+        "/oauth/magic-link/verify",
     }
 )
+
+
+def _default_repo_names() -> dict[int, str]:
+    return dict(DEFAULT_REPO_NAMES)
+
+
+def _default_validator_emails() -> dict[int, list[str]]:
+    return {1: [], 2: [], 3: []}
+
+
+def _parse_optional_bool_env(name: str) -> bool | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: expected true/false.")
+
+
+def _parse_csv_env(name: str) -> list[str]:
+    raw = os.environ.get(name, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer value for {name}: {raw!r}.") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value}.")
+    return value
 
 
 def get_gateway_version() -> str:
@@ -86,6 +144,16 @@ class GatewayConfig:
     github_transport: httpx.AsyncBaseTransport | None = None
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    proposer_backend: str = "local_git"
+    staging_dir: Path | None = None
+    enable_proposer: bool | None = None
+    github_write_token: str = ""
+    repo_names: dict[int, str] = field(default_factory=_default_repo_names)
+    validator_emails: dict[int, list[str]] = field(default_factory=_default_validator_emails)
+    contacts_db_path: Path | None = None
+    contacts_master_key: str = ""
+    magic_link_ttl_seconds: int = 900
+    allowed_email_domains: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         normalized_mode = self.auth_mode.strip().lower() if isinstance(self.auth_mode, str) else ""
@@ -94,6 +162,26 @@ class GatewayConfig:
                 f"Invalid AUTH_MODE {self.auth_mode!r}; expected one of: github, static, hybrid."
             )
         object.__setattr__(self, "auth_mode", normalized_mode)
+
+        normalized_backend = (
+            self.proposer_backend.strip().lower() if isinstance(self.proposer_backend, str) else ""
+        )
+        if normalized_backend not in VALID_PROPOSER_BACKENDS:
+            raise ValueError(
+                f"Invalid PROPOSER_BACKEND {self.proposer_backend!r}; "
+                "expected 'local_git' or 'github'."
+            )
+        object.__setattr__(self, "proposer_backend", normalized_backend)
+
+        if (
+            isinstance(self.magic_link_ttl_seconds, bool)
+            or not isinstance(self.magic_link_ttl_seconds, int)
+            or self.magic_link_ttl_seconds <= 0
+        ):
+            raise ValueError(
+                f"magic_link_ttl_seconds must be a positive integer, "
+                f"got {self.magic_link_ttl_seconds!r}."
+            )
 
         has_static = bool(self.static_tokens_json and self.static_tokens_json.strip())
         if normalized_mode == "github" and has_static:
@@ -127,6 +215,18 @@ class GatewayConfig:
         )
         raw_jwt = os.environ.get("BRAIN_JWT_SECRET")
         raw_public = os.environ.get("BRAIN_PUBLIC_URL", "").strip() or None
+        raw_staging = os.environ.get("BRAIN_STAGING_DIR", "").strip()
+        raw_contacts_db = os.environ.get("BRAIN_CONTACTS_DB", "").strip()
+        raw_write_token = (
+            os.environ.get("GITHUB_WRITE_TOKEN", "") or os.environ.get("GITHUB_TOKEN", "")
+        ).strip()
+        repo_names = {
+            lvl: os.environ.get(f"REPO_N{lvl}_NAME", "").strip() or DEFAULT_REPO_NAMES[lvl]
+            for lvl in (1, 2, 3)
+        }
+        validator_emails = {
+            lvl: _parse_csv_env(f"VALIDATOR_EMAILS_N{lvl}") for lvl in (1, 2, 3)
+        }
         return cls(
             db_dir=resolved_db,
             audit_log=resolved_audit,
@@ -142,6 +242,17 @@ class GatewayConfig:
             github_oauth_base=os.environ.get("GITHUB_OAUTH_BASE", "https://github.com"),
             allowed_hosts=allowed_hosts,
             allowed_origins=allowed_origins,
+            proposer_backend=os.environ.get("PROPOSER_BACKEND", "local_git").strip().lower()
+            or "local_git",
+            staging_dir=Path(raw_staging) if raw_staging else None,
+            enable_proposer=_parse_optional_bool_env("ENABLE_PROPOSER"),
+            github_write_token=raw_write_token,
+            repo_names=repo_names,
+            validator_emails=validator_emails,
+            contacts_db_path=Path(raw_contacts_db) if raw_contacts_db else None,
+            contacts_master_key=os.environ.get("BRAIN_CONTACTS_MASTER_KEY", ""),
+            magic_link_ttl_seconds=_parse_positive_int_env("MAGIC_LINK_TTL_SECONDS", 900),
+            allowed_email_domains=tuple(_parse_csv_env("BRAIN_ALLOWED_EMAIL_DOMAINS")),
         )
 
 
@@ -269,29 +380,181 @@ def _resolve_redirect_uri(request: Request, config: GatewayConfig) -> str:
     return str(request.url_for("oauth_github_callback"))
 
 
+def _resolve_public_base_url(request: Request, config: GatewayConfig) -> str:
+    if config.public_url:
+        return config.public_url.rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
+def _build_proposer_backend(config: GatewayConfig) -> PRStagingBackend | None:
+    should_enable = (
+        config.enable_proposer
+        if config.enable_proposer is not None
+        else (config.staging_dir is not None or config.proposer_backend == "github")
+    )
+    if not should_enable:
+        return None
+    if config.proposer_backend == "github":
+        token = config.github_write_token.strip()
+        org = (config.github_org or "").strip()
+        if not token or not org:
+            raise ValueError(
+                "PROPOSER_BACKEND=github requires GITHUB_WRITE_TOKEN (or GITHUB_TOKEN) "
+                "and GITHUB_ORG."
+            )
+        return GitHubPRBackend(
+            token=token,
+            org_or_owner=org,
+            repo_names=config.repo_names,
+            api_base_url=config.github_api_base,
+        )
+    staging_root = (
+        config.staging_dir if config.staging_dir is not None else config.db_dir.parent / "staging"
+    )
+    return LocalGitPRBackend(staging_root=staging_root, repo_names=config.repo_names)
+
+
+def _run_propose_sync(
+    *,
+    service: ProposalService,
+    entity_type: str,
+    contenu: str,
+    author: str,
+    author_level: int,
+    allowed_email_domains: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    splitter = FactSplitter(
+        llm_provider=get_llm_provider_from_env(),
+        allowed_email_domains=allowed_email_domains,
+    )
+    return service.propose(
+        entity_type,
+        contenu,
+        author,
+        author_level,
+        splitter_fn=splitter.split,
+    )
+
+
+def _build_magic_link_confirm_html(raw_token: str) -> str:
+    escaped_token = html.escape(raw_token, quote=True)
+    return (
+        "<!doctype html>"
+        '<html lang="fr"><head><meta charset="utf-8">'
+        "<title>Company Brain — Confirmation de connexion</title></head>"
+        "<body>"
+        "<h1>Confirmation de connexion (Niveau 1)</h1>"
+        "<p>Cliquez ci-dessous pour valider votre lien de connexion à usage unique.</p>"
+        '<form method="POST" action="/oauth/magic-link/verify">'
+        f'<input type="hidden" name="token" value="{escaped_token}">'
+        '<button type="submit">Confirmer la connexion (Niveau 1)</button>'
+        "</form>"
+        "</body></html>"
+    )
+
+
+def _build_magic_link_email(verify_url: str, ttl_seconds: int) -> tuple[str, str, str]:
+    ttl_minutes = max(1, round(ttl_seconds / 60))
+    subject = "[Company Brain] Lien de connexion (Niveau 1)"
+    text_body = (
+        "Voici votre lien de connexion à usage unique pour Company Brain.\n\n"
+        f"{verify_url}\n\n"
+        f"Ce lien expire dans {ttl_minutes} minute(s) et ouvre une session "
+        "strictement plafonnée au niveau 1 (Membres).\n"
+        "Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.\n"
+    )
+    escaped_url = html.escape(verify_url, quote=True)
+    html_body = (
+        "<html><body>"
+        "<p>Voici votre lien de connexion à usage unique pour <strong>Company Brain</strong>.</p>"
+        f'<p><a href="{escaped_url}">Se connecter à Company Brain</a></p>'
+        f"<p>Ce lien expire dans {ttl_minutes} minute(s) et ouvre une session "
+        "strictement plafonnée au <strong>niveau 1 (Membres)</strong>.</p>"
+        "<p><em>Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.</em></p>"
+        "</body></html>"
+    )
+    return subject, text_body, html_body
+
+
+def _issue_magic_link_sync(
+    *,
+    db_path: Path,
+    master_key: str,
+    ttl_seconds: int,
+    email: str,
+) -> tuple[str, str] | None:
+    vault = ContactsVault(db_path, master_key)
+    try:
+        manager = MagicLinkManager(vault, ttl_seconds=ttl_seconds)
+        try:
+            issued = manager.issue_for_email(email)
+        except ValueError:
+            return None
+        if issued is None:
+            return None
+        raw_token, contact = issued
+        return raw_token, (contact.email or email)
+    finally:
+        vault.close()
+
+
+def _consume_magic_link_sync(
+    *,
+    db_path: Path,
+    master_key: str,
+    ttl_seconds: int,
+    raw_token: str,
+) -> str:
+    vault = ContactsVault(db_path, master_key)
+    try:
+        manager = MagicLinkManager(vault, ttl_seconds=ttl_seconds)
+        contact = manager.consume(raw_token)
+        return contact.person_id
+    finally:
+        vault.close()
+
+
 def create_mcp_server(
     *,
     db_dir: Path | str,
     audit_log: Path | str | None = None,
     default_principal: AuthPrincipal | None = None,
+    audit_logger: AuditLogger | None = None,
+    proposer_backend: PRStagingBackend | None = None,
+    validator_emails: dict[int, list[str]] | None = None,
+    proposer_service: ProposalService | None = None,
+    allowed_email_domains: tuple[str, ...] = (),
 ) -> MCPServer:
-    """Create and configure the read-only MCPServer with tools and brain://index resource."""
+    """Create and configure the multi-level MCPServer with tools and brain://index resource."""
     resolved_db_dir = Path(db_dir)
-    logger = AuditLogger(resolve_audit_log_path(resolved_db_dir, audit_log))
+    logger_audit = (
+        audit_logger
+        if audit_logger is not None
+        else AuditLogger(resolve_audit_log_path(resolved_db_dir, audit_log))
+    )
     read_only_annotations = ToolAnnotations(
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
         openWorldHint=False,
     )
+    write_proposal_annotations = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+    proposer_enabled = proposer_service is not None or proposer_backend is not None
+    instructions = (
+        "Serveur MCP multi-niveaux. "
+        "Consultez brain://index, puis chercher(), contexte(), chronologie(), lire()"
+        + (", et proposer()." if proposer_enabled else ".")
+    )
 
     mcp = MCPServer(
         "company-brain-for-asso",
         version=get_gateway_version(),
-        instructions=(
-            "Serveur MCP en lecture seule multi-niveaux. "
-            "Consultez brain://index, puis chercher(), contexte(), chronologie(), et lire()."
-        ),
+        instructions=instructions,
     )
 
     def _active_principal() -> AuthPrincipal:
@@ -311,7 +574,7 @@ def create_mcp_server(
         try:
             content = await anyio.to_thread.run_sync(get_index, resolved_db_dir, principal.level)
         except Exception:
-            logger.log_access(
+            logger_audit.log_access(
                 user=principal.user,
                 level=principal.level,
                 action="index",
@@ -319,7 +582,7 @@ def create_mcp_server(
                 status="error",
             )
             raise
-        logger.log_access(
+        logger_audit.log_access(
             user=principal.user,
             level=principal.level,
             action="index",
@@ -331,8 +594,8 @@ def create_mcp_server(
     @mcp.tool(
         name="chercher",
         description=(
-            "Recherche plein texte (FTS5) multi-niveaux dans les fiches autorisées. "
-            "Renvoie des résumés d'une ligne dédupliqués par entité."
+            "Recherche hybride (FTS5 + similarité vectorielle RRF) multi-niveaux dans les fiches "
+            "autorisées. Renvoie des résumés d'une ligne dédupliqués par entité."
         ),
         annotations=read_only_annotations,
     )
@@ -355,7 +618,7 @@ def create_mcp_server(
                 limite,
             )
         except Exception:
-            logger.log_access(
+            logger_audit.log_access(
                 user=principal.user,
                 level=principal.level,
                 action="chercher",
@@ -363,7 +626,7 @@ def create_mcp_server(
                 status="error",
             )
             raise
-        logger.log_access(
+        logger_audit.log_access(
             user=principal.user,
             level=principal.level,
             action="chercher",
@@ -396,7 +659,7 @@ def create_mcp_server(
                 budget,
             )
         except Exception:
-            logger.log_access(
+            logger_audit.log_access(
                 user=principal.user,
                 level=principal.level,
                 action="contexte",
@@ -404,7 +667,7 @@ def create_mcp_server(
                 status="error",
             )
             raise
-        logger.log_access(
+        logger_audit.log_access(
             user=principal.user,
             level=principal.level,
             action="contexte",
@@ -435,7 +698,7 @@ def create_mcp_server(
                 depuis,
             )
         except Exception:
-            logger.log_access(
+            logger_audit.log_access(
                 user=principal.user,
                 level=principal.level,
                 action="chronologie",
@@ -443,7 +706,7 @@ def create_mcp_server(
                 status="error",
             )
             raise
-        logger.log_access(
+        logger_audit.log_access(
             user=principal.user,
             level=principal.level,
             action="chronologie",
@@ -462,7 +725,7 @@ def create_mcp_server(
         try:
             result = await anyio.to_thread.run_sync(lire, resolved_db_dir, principal.level, id)
         except Exception:
-            logger.log_access(
+            logger_audit.log_access(
                 user=principal.user,
                 level=principal.level,
                 action="lire",
@@ -470,7 +733,7 @@ def create_mcp_server(
                 status="error",
             )
             raise
-        logger.log_access(
+        logger_audit.log_access(
             user=principal.user,
             level=principal.level,
             action="lire",
@@ -478,6 +741,91 @@ def create_mcp_server(
             status="not_found" if result.get("statut") == "not_found" else "ok",
         )
         return result
+
+    if proposer_enabled:
+
+        @mcp.tool(
+            name="proposer",
+            description=(
+                "Propose une nouvelle fiche (YAML structuré) ou un texte brut ('auto') "
+                "découpé automatiquement via FactSplitter, validé (schéma + RGPD + anti-fuite) "
+                "et ouvert sous forme de PR isolée par niveau sans écriture directe."
+            ),
+            annotations=write_proposal_annotations,
+        )
+        async def tool_proposer(type: str, contenu: str) -> str:
+            principal = _active_principal()
+            target_label = type.strip() or "auto"
+            try:
+                if proposer_service is not None:
+                    service = proposer_service
+                else:
+                    assert proposer_backend is not None
+                    service = ProposalService(
+                        backend=proposer_backend,
+                        mailer=Mailer(SMTPConfig.from_env()),
+                        validator_emails_by_level=validator_emails,
+                        known_entities_db_dir=resolved_db_dir,
+                        allowed_email_domains=allowed_email_domains,
+                    )
+                result = await anyio.to_thread.run_sync(
+                    lambda: _run_propose_sync(
+                        service=service,
+                        entity_type=type,
+                        contenu=contenu,
+                        author=principal.user,
+                        author_level=principal.level,
+                        allowed_email_domains=allowed_email_domains,
+                    )
+                )
+            except (
+                PIIBlockedError,
+                ValueError,
+                TypeError,
+                PermissionError,
+                FileNotFoundError,
+                RuntimeError,
+            ) as exc:
+                logger_audit.log_access(
+                    user=principal.user,
+                    level=principal.level,
+                    action="proposer",
+                    target=target_label,
+                    status=cast(AuditStatus, "rejected"),
+                )
+                return json.dumps(
+                    {"statut": "rejete", "erreur": str(exc)},
+                    ensure_ascii=False,
+                )
+
+            if not result.get("accepted"):
+                error_messages = [
+                    str(err.get("message") or err) for err in result.get("errors", [])
+                ]
+                error_summary = "; ".join(error_messages) or "Proposition rejetée."
+                logger_audit.log_access(
+                    user=principal.user,
+                    level=principal.level,
+                    action="proposer",
+                    target=target_label,
+                    status=cast(AuditStatus, "rejected"),
+                )
+                return json.dumps(
+                    {"statut": "rejete", "erreur": error_summary, **result},
+                    ensure_ascii=False,
+                )
+
+            logger_audit.log_access(
+                user=principal.user,
+                level=principal.level,
+                action="proposer",
+                target=target_label,
+                status="ok",
+            )
+            return json.dumps(
+                {"statut": "propose", **result},
+                ensure_ascii=False,
+            )
 
     return mcp
 
@@ -502,7 +850,16 @@ def create_http_app(config: GatewayConfig) -> Starlette:
         jwt_secret=jwt_secret,
         static_tokens=static_tokens,
     )
-    mcp = create_mcp_server(db_dir=config.db_dir, audit_log=config.audit_log)
+    audit_logger = AuditLogger(resolve_audit_log_path(config.db_dir, config.audit_log))
+    proposer_backend = _build_proposer_backend(config)
+    mcp = create_mcp_server(
+        db_dir=config.db_dir,
+        audit_log=config.audit_log,
+        audit_logger=audit_logger,
+        proposer_backend=proposer_backend,
+        validator_emails=config.validator_emails,
+        allowed_email_domains=config.allowed_email_domains,
+    )
     version = get_gateway_version()
 
     @mcp.custom_route("/healthz", methods=["GET"], name="healthz")
@@ -705,6 +1062,201 @@ def create_http_app(config: GatewayConfig) -> Starlette:
                 "expires_at": expires_at,
                 "user": username,
                 "level": level,
+            }
+        )
+
+    @mcp.custom_route(
+        "/oauth/magic-link/request",
+        methods=["POST"],
+        name="oauth_magic_link_request",
+    )
+    async def oauth_magic_link_request(request: Request) -> Response:
+        if (
+            config.auth_mode == "static"
+            or config.contacts_db_path is None
+            or not config.contacts_master_key
+            or not jwt_secret
+        ):
+            return JSONResponse(
+                {"error": "Magic link authentication is not configured"},
+                status_code=503,
+            )
+
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return JSONResponse(
+                {"error": "invalid_request", "detail": "Request body must be valid JSON."},
+                status_code=400,
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"error": "invalid_request", "detail": "Request body must be a JSON object."},
+                status_code=400,
+            )
+        raw_email = body.get("email")
+        if not isinstance(raw_email, str) or not raw_email.strip():
+            return JSONResponse(
+                {"error": "invalid_request", "detail": "email is required."},
+                status_code=400,
+            )
+
+        try:
+            issued = await anyio.to_thread.run_sync(
+                lambda: _issue_magic_link_sync(
+                    db_path=config.contacts_db_path,  # type: ignore[arg-type]
+                    master_key=config.contacts_master_key,
+                    ttl_seconds=config.magic_link_ttl_seconds,
+                    email=raw_email.strip(),
+                )
+            )
+        except (ValueError, FileNotFoundError):
+            logger.warning("Magic link contacts vault is misconfigured.")
+            return JSONResponse(
+                {"error": "Magic link authentication is misconfigured"},
+                status_code=503,
+            )
+        if issued is not None:
+            raw_token, recipient = issued
+            base_url = _resolve_public_base_url(request, config)
+            verify_url = f"{base_url}/oauth/magic-link/verify?token={quote(raw_token, safe='')}"
+            subject, text_body, html_body = _build_magic_link_email(
+                verify_url,
+                config.magic_link_ttl_seconds,
+            )
+            mailer = Mailer(SMTPConfig.from_env())
+            try:
+                await anyio.to_thread.run_sync(
+                    lambda: mailer.send_email(
+                        [recipient],
+                        subject,
+                        text_body,
+                        html_body=html_body,
+                    )
+                )
+            except MailerError:
+                # Keep HTTP 202 uniform to avoid leaking whether the email exists.
+                logger.warning("Failed to deliver magic-link email via SMTP.")
+
+        return JSONResponse(
+            {
+                "status": "accepted",
+                "message": "If this address is registered, a login link has been sent.",
+            },
+            status_code=202,
+        )
+
+    @mcp.custom_route(
+        "/oauth/magic-link/verify",
+        methods=["GET", "POST"],
+        name="oauth_magic_link_verify",
+    )
+    async def oauth_magic_link_verify(request: Request) -> Response:
+        if (
+            config.auth_mode == "static"
+            or config.contacts_db_path is None
+            or not config.contacts_master_key
+            or not jwt_secret
+        ):
+            return JSONResponse(
+                {"error": "Magic link authentication is not configured"},
+                status_code=503,
+            )
+
+        if request.method == "POST":
+            content_type = request.headers.get("content-type", "").lower()
+            if (
+                "application/x-www-form-urlencoded" in content_type
+                or "multipart/form-data" in content_type
+            ):
+                try:
+                    form = await request.form()
+                except (HTTPException, MultiPartException, ValueError):
+                    return JSONResponse(
+                        {"error": "invalid_request", "detail": "Request form body is invalid."},
+                        status_code=400,
+                    )
+                token_val = form.get("token")
+                raw_token = token_val.strip() if isinstance(token_val, str) else ""
+            else:
+                try:
+                    body = await request.json()
+                except (ValueError, UnicodeDecodeError):
+                    return JSONResponse(
+                        {"error": "invalid_request", "detail": "Request body must be valid JSON."},
+                        status_code=400,
+                    )
+                token_val = body.get("token") if isinstance(body, dict) else None
+                raw_token = token_val.strip() if isinstance(token_val, str) else ""
+        else:
+            raw_token = request.query_params.get("token", "").strip()
+            accept_header = request.headers.get("accept", "").lower()
+            if raw_token and "text/html" in accept_header and request.query_params.get("consume") != "1":
+                # Guard single-use tokens against email link prefetchers (SafeLinks / Proofpoint).
+                return HTMLResponse(
+                    _build_magic_link_confirm_html(raw_token),
+                    status_code=200,
+                    headers={
+                        "Cache-Control": "no-store",
+                        "Pragma": "no-cache",
+                        "Referrer-Policy": "no-referrer",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+
+        if not raw_token:
+            return JSONResponse(
+                {
+                    "error": "invalid_token",
+                    "detail": "Invalid, expired, or already used magic link",
+                },
+                status_code=401,
+            )
+
+        try:
+            person_id = await anyio.to_thread.run_sync(
+                lambda: _consume_magic_link_sync(
+                    db_path=config.contacts_db_path,  # type: ignore[arg-type]
+                    master_key=config.contacts_master_key,
+                    ttl_seconds=config.magic_link_ttl_seconds,
+                    raw_token=raw_token,
+                )
+            )
+        except (ValueError, FileNotFoundError):
+            logger.warning("Magic link contacts vault is misconfigured.")
+            return JSONResponse(
+                {"error": "Magic link authentication is misconfigured"},
+                status_code=503,
+            )
+        except MagicLinkError as exc:
+            return JSONResponse(
+                {"error": "invalid_token", "detail": str(exc)},
+                status_code=401,
+            )
+
+        # ADR 0002: magic-link email login is strictly capped at Level 1 (even for N2/N3 contacts).
+        issued_level = 1
+        jwt_token, expires_at = issue_session_token(
+            person_id,
+            issued_level,
+            secret=jwt_secret,
+            ttl_seconds=JWT_TTL_SECONDS,
+        )
+        audit_logger.log_access(
+            user=person_id,
+            level=issued_level,
+            action="magic_link_login",
+            target="magic_link",
+            status="ok",
+        )
+        return JSONResponse(
+            {
+                "access_token": jwt_token,
+                "token_type": "Bearer",
+                "expires_in": JWT_TTL_SECONDS,
+                "expires_at": expires_at,
+                "user": person_id,
+                "level": issued_level,
             }
         )
 

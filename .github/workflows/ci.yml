@@ -66,6 +66,9 @@ jobs:
           docker run --rm company-brain-for-asso:ci-smoke brain-validate --help >/dev/null
           docker run --rm company-brain-for-asso:ci-smoke brain-indexer --help >/dev/null
           docker run --rm company-brain-for-asso:ci-smoke brain-gateway --help >/dev/null
+          docker run --rm company-brain-for-asso:ci-smoke brain-contacts --help >/dev/null
+          docker run --rm company-brain-for-asso:ci-smoke brain-digest --help >/dev/null
+          docker run --rm company-brain-for-asso:ci-smoke brain-whatsapp --help >/dev/null
 
       - name: Validate standalone (Caddy) and shared (Traefik) Compose manifests
         run: |

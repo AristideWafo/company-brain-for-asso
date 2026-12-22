@@ -20,6 +20,11 @@ COPY schemas ./schemas
 COPY validator ./validator
 COPY indexer ./indexer
 COPY gateway ./gateway
+COPY contacts ./contacts
+COPY proposer ./proposer
+COPY digest ./digest
+COPY staging_ai ./staging_ai
+COPY whatsapp ./whatsapp
 RUN uv sync --frozen --no-dev --no-editable
 
 # ==============================================================================
@@ -32,7 +37,7 @@ LABEL org.opencontainers.image.title="company-brain-for-asso" \
       org.opencontainers.image.source="https://github.com/aristidewafo/company-brain-for-asso" \
       org.opencontainers.image.licenses="MIT"
 
-# Runtime-only dependency: git + ca-certificates for `brain-indexer` (`git pull --ff-only`)
+# Runtime-only dependency: git + ca-certificates for `brain-indexer` (`git pull --ff-only`) and `proposer` (`local_git`)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -40,7 +45,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 brain \
     && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/brain --shell /usr/sbin/nologin brain \
-    && install -d -o brain -g brain -m 0750 /app /data /data/db /data/repos /data/audit
+    && install -d -o brain -g brain -m 0750 \
+        /app \
+        /data \
+        /data/db \
+        /data/repos \
+        /data/audit \
+        /data/contacts \
+        /data/staging \
+        /data/whatsapp
 
 WORKDIR /app
 
@@ -52,6 +65,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     BRAIN_DB_DIR="/data/db" \
     BRAIN_AUDIT_LOG="/data/audit/audit.jsonl" \
+    BRAIN_CONTACTS_DB="/data/contacts/contacts.db" \
+    BRAIN_STAGING_DIR="/data/staging" \
+    WHATSAPP_LEDGER_DB="/data/whatsapp/ledger.db" \
     BRAIN_PORT="8000"
 
 USER brain

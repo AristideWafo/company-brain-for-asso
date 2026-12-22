@@ -22,7 +22,16 @@
 		}
 	}
 
-	# MCP Streamable HTTP/SSE (`/mcp`), OAuth (`/oauth/*`), and `/healthz` -> read-only gateway (port 8000)
+	# Official Meta WhatsApp Cloud API 1-to-1 webhook -> isolated whatsapp service (port 8002)
+	handle /webhook/whatsapp* {
+		reverse_proxy whatsapp:8002 {
+			health_uri /healthz
+			health_interval 30s
+			health_timeout 5s
+		}
+	}
+
+	# MCP Streamable HTTP/SSE (`/mcp`), OAuth & Magic-Link (`/oauth/*`, `/auth/*`), and `/healthz` -> gateway (port 8000)
 	handle {
 		reverse_proxy mcp-gateway:8000 {
 			flush_interval -1

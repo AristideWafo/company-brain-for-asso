@@ -12,7 +12,7 @@ name: company-brain
 
 services:
   mcp-gateway:
-    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:0.1.0}
+    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:1.0.0}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -51,12 +51,42 @@ services:
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       GITHUB_REDIRECT_URI: ${GITHUB_REDIRECT_URI:-https://${BRAIN_HOSTNAME:-localhost}/oauth/github/callback}
       BRAIN_STATIC_TOKENS_JSON: ${BRAIN_STATIC_TOKENS_JSON:-}
+      REPO_N1_NAME: ${REPO_N1_NAME:-brain-n1}
+      REPO_N2_NAME: ${REPO_N2_NAME:-brain-n2}
+      REPO_N3_NAME: ${REPO_N3_NAME:-brain-n3}
+      BRAIN_CONTACTS_DB: /data/contacts/contacts.db
+      BRAIN_CONTACTS_MASTER_KEY: ${BRAIN_CONTACTS_MASTER_KEY:-}
+      BRAIN_STAGING_DIR: /data/staging
+      PROPOSER_BACKEND: ${PROPOSER_BACKEND:-local_git}
+      GITHUB_WRITE_TOKEN: ${GITHUB_WRITE_TOKEN:-}
+      VALIDATOR_EMAILS_N1: ${VALIDATOR_EMAILS_N1:-}
+      VALIDATOR_EMAILS_N2: ${VALIDATOR_EMAILS_N2:-}
+      VALIDATOR_EMAILS_N3: ${VALIDATOR_EMAILS_N3:-}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_TLS: ${SMTP_TLS:-false}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+      EMAIL_FROM: ${EMAIL_FROM:-brain@asso.local}
+      BRAIN_EMBEDDING_PROVIDER: ${BRAIN_EMBEDDING_PROVIDER:-local}
+      BRAIN_EMBEDDING_API_KEY: ${BRAIN_EMBEDDING_API_KEY:-}
+      BRAIN_EMBEDDING_BASE_URL: ${BRAIN_EMBEDDING_BASE_URL:-}
+      BRAIN_EMBEDDING_MODEL: ${BRAIN_EMBEDDING_MODEL:-}
+      BRAIN_LLM_PROVIDER: ${BRAIN_LLM_PROVIDER:-local}
+      BRAIN_LLM_API_KEY: ${BRAIN_LLM_API_KEY:-}
+      BRAIN_LLM_BASE_URL: ${BRAIN_LLM_BASE_URL:-}
+      BRAIN_LLM_MODEL: ${BRAIN_LLM_MODEL:-}
+      BRAIN_ALLOWED_EMAIL_DOMAINS: ${BRAIN_ALLOWED_EMAIL_DOMAINS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       # Isolation physique au niveau noyau : le gateway ne peut JAMAIS modifier n1/n2/n3.db
       - brain_db:/data/db:ro
-      # Seul le volume dédié au journal d'audit JSONL est monté en écriture
       - brain_audit:/data/audit:rw
+      # Consommation à usage unique des jetons de lien magique Niveau 1
+      - brain_contacts:/data/contacts:rw
+      # Branches/PR de staging local pour l'outil `proposer` (`local_git`)
+      - brain_staging:/data/staging:rw
     healthcheck:
       test:
         - CMD
@@ -71,7 +101,7 @@ services:
       - brain_internal
 
   indexer:
-    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:0.1.0}
+    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:1.0.0}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -105,10 +135,15 @@ services:
       GITHUB_ORG: ${GITHUB_ORG:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_PROJECT_NUMBER: ${GITHUB_PROJECT_NUMBER:-}
+      BRAIN_EMBEDDING_PROVIDER: ${BRAIN_EMBEDDING_PROVIDER:-local}
+      BRAIN_EMBEDDING_API_KEY: ${BRAIN_EMBEDDING_API_KEY:-}
+      BRAIN_EMBEDDING_BASE_URL: ${BRAIN_EMBEDDING_BASE_URL:-}
+      BRAIN_EMBEDDING_MODEL: ${BRAIN_EMBEDDING_MODEL:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - brain_db:/data/db:rw
       - brain_repos:/data/repos:rw
+      - brain_staging:/data/staging:ro
     healthcheck:
       test:
         - CMD
@@ -119,6 +154,106 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks:
+      - brain_internal
+
+  whatsapp:
+    image: ${BRAIN_IMAGE:-ghcr.io/aristidewafo/company-brain-for-asso:1.0.0}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command:
+      - brain-whatsapp
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8002"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    environment:
+      TMPDIR: /tmp
+      BRAIN_PORT: "8002"
+      BRAIN_DB_DIR: /data/db
+      BRAIN_AUDIT_LOG: /data/audit/audit.jsonl
+      BRAIN_CONTACTS_DB: /data/contacts/contacts.db
+      BRAIN_CONTACTS_MASTER_KEY: ${BRAIN_CONTACTS_MASTER_KEY:-}
+      BRAIN_STAGING_DIR: /data/staging
+      PROPOSER_BACKEND: ${PROPOSER_BACKEND:-local_git}
+      GITHUB_ORG: ${GITHUB_ORG:-}
+      GITHUB_WRITE_TOKEN: ${GITHUB_WRITE_TOKEN:-}
+      REPO_N1_NAME: ${REPO_N1_NAME:-brain-n1}
+      REPO_N2_NAME: ${REPO_N2_NAME:-brain-n2}
+      REPO_N3_NAME: ${REPO_N3_NAME:-brain-n3}
+      VALIDATOR_EMAILS_N1: ${VALIDATOR_EMAILS_N1:-}
+      VALIDATOR_EMAILS_N2: ${VALIDATOR_EMAILS_N2:-}
+      VALIDATOR_EMAILS_N3: ${VALIDATOR_EMAILS_N3:-}
+      SMTP_HOST: ${SMTP_HOST:-mailpit}
+      SMTP_PORT: ${SMTP_PORT:-1025}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_TLS: ${SMTP_TLS:-false}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
+      EMAIL_FROM: ${EMAIL_FROM:-brain@asso.local}
+      BRAIN_EMBEDDING_PROVIDER: ${BRAIN_EMBEDDING_PROVIDER:-local}
+      BRAIN_EMBEDDING_API_KEY: ${BRAIN_EMBEDDING_API_KEY:-}
+      BRAIN_EMBEDDING_BASE_URL: ${BRAIN_EMBEDDING_BASE_URL:-}
+      BRAIN_EMBEDDING_MODEL: ${BRAIN_EMBEDDING_MODEL:-}
+      BRAIN_LLM_PROVIDER: ${BRAIN_LLM_PROVIDER:-local}
+      BRAIN_LLM_API_KEY: ${BRAIN_LLM_API_KEY:-}
+      BRAIN_LLM_BASE_URL: ${BRAIN_LLM_BASE_URL:-}
+      BRAIN_LLM_MODEL: ${BRAIN_LLM_MODEL:-}
+      BRAIN_ALLOWED_EMAIL_DOMAINS: ${BRAIN_ALLOWED_EMAIL_DOMAINS:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_DRY_RUN: ${WHATSAPP_DRY_RUN:-true}
+      WHATSAPP_MAX_READ_LEVEL: ${WHATSAPP_MAX_READ_LEVEL:-2}
+      WHATSAPP_LEDGER_DB: /data/whatsapp/ledger.db
+      WHATSAPP_MONTHLY_BUDGET_EUR: ${WHATSAPP_MONTHLY_BUDGET_EUR:-15.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      # Isolation physique noyau : whatsapp lit n1/n2/n3.db et contacts.db uniquement en lecture seule (:ro)
+      - brain_db:/data/db:ro
+      - brain_contacts:/data/contacts:ro
+      - brain_staging:/data/staging:rw
+      - brain_whatsapp:/data/whatsapp:rw
+      - brain_audit:/data/audit:rw
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - brain_internal
+
+  mailpit:
+    image: axllent/mailpit:v1.22
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    ports:
+      # Strictement lié à l'interface loopback locale (accès par tunnel SSH uniquement)
+      - "127.0.0.1:${MAILPIT_BIND_PORT:-18025}:8025"
+    environment:
+      MP_MAX_MESSAGES: "200"
     networks:
       - brain_internal
 
@@ -146,6 +281,8 @@ services:
         condition: service_healthy
       indexer:
         condition: service_healthy
+      whatsapp:
+        condition: service_healthy
     networks:
       - brain_internal
 
@@ -153,6 +290,9 @@ volumes:
   brain_db:
   brain_repos:
   brain_audit:
+  brain_contacts:
+  brain_staging:
+  brain_whatsapp:
   caddy_data:
   caddy_config:
 

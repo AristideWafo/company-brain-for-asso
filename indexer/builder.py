@@ -16,6 +16,12 @@ from typing import Any
 
 import yaml
 
+from indexer.embeddings import (
+    EmbeddingProvider,
+    get_embedding_provider_from_env,
+    l2_normalize,
+    pack_vector,
+)
 from indexer.github_projects import TaskRecord
 from schemas.db_contract import (
     DEFAULT_FALLBACK_LEVEL,
@@ -519,6 +525,7 @@ def rebuild_level(
     *,
     strict: bool = True,
     tasks: Sequence[TaskRecord] | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
 ) -> BuildResult:
     """Atomically rebuild `n{level}.db` from `repo_dir` into `output_dir`.
 
@@ -585,11 +592,43 @@ def rebuild_level(
     built_at = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     index_markdown = generate_index_markdown(level, docs, level_tasks)
 
+    # Compute embeddings strictly from THIS level's validated documents before opening SQLite.
+    provider = (
+        embedding_provider if embedding_provider is not None else get_embedding_provider_from_env()
+    )
+    embedding_rows: list[tuple[str, str, int, bytes]] = []
+    if docs:
+        embedding_texts = [
+            f"{doc.title}\n{doc.resume}\n{doc.body_md}\n{doc.frontmatter_text}" for doc in docs
+        ]
+        vectors = provider.embed_texts(embedding_texts)
+        if len(vectors) != len(docs):
+            raise ValueError(
+                f"Embedding provider returned {len(vectors)} vectors for {len(docs)} documents."
+            )
+        embedding_dim = len(vectors[0])
+        if embedding_dim <= 0:
+            raise ValueError("Embedding provider returned empty vectors.")
+        for doc, raw_vec in zip(docs, vectors, strict=True):
+            if len(raw_vec) != embedding_dim:
+                raise ValueError(
+                    f"Embedding vector dimension mismatch for {doc.id!r}: "
+                    f"{len(raw_vec)} != {embedding_dim}"
+                )
+            norm_vec = l2_normalize(raw_vec)
+            embedding_rows.append(
+                (doc.id, provider.model_name, embedding_dim, pack_vector(norm_vec))
+            )
+    else:
+        embedding_dim = provider.dim
+
     meta_rows = [
         ("level", str(level)),
         ("built_at", built_at),
         ("entity_count", str(len(docs))),
         ("index_markdown", index_markdown),
+        ("embedding_model", provider.model_name),
+        ("embedding_dim", str(embedding_dim)),
     ]
 
     entity_rows = [
@@ -685,6 +724,13 @@ def rebuild_level(
                     """,
                     fts_rows,
                 )
+                conn.executemany(
+                    """
+                    INSERT INTO entity_embeddings (id, model, dim, vector_blob)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    embedding_rows,
+                )
                 conn.execute("INSERT INTO entities_fts(entities_fts) VALUES('optimize')")
 
             # Switch to DELETE journal mode so gateway can open `mode=ro` on read-only dirs
@@ -720,6 +766,7 @@ def rebuild_all(
     *,
     strict: bool = True,
     tasks: Sequence[TaskRecord] | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
 ) -> dict[int, BuildResult]:
     """Rebuild all configured levels in ascending order (1, 2, 3)."""
     results: dict[int, BuildResult] = {}
@@ -730,5 +777,6 @@ def rebuild_all(
             output_dir=output_dir,
             strict=strict,
             tasks=tasks,
+            embedding_provider=embedding_provider,
         )
     return results

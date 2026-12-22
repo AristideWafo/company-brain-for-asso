@@ -15,7 +15,7 @@ name: Validate Content & Stale PR Governance
 #       - cron: "0 6 * * *"
 #   jobs:
 #     brain-governance:
-#       uses: AristideWafo/company-brain-for-asso/.github/workflows/validate-content.yml@v0.1.0
+#       uses: AristideWafo/company-brain-for-asso/.github/workflows/validate-content.yml@v1.0.0
 #       with:
 #         level: 2
 #         content_dir: "."
@@ -58,7 +58,7 @@ on:
         description: "Trusted Git tag or ref of AristideWafo/company-brain-for-asso for brain-validate."
         required: false
         type: string
-        default: "v0.1.0"
+        default: "v1.0.0"
       enable_stale_close:
         description: "Automatically close pull requests inactive for 7 days."
         required: false
@@ -111,7 +111,7 @@ jobs:
       - name: Install trusted brain-validate CLI from upstream engine repository
         if: github.repository != 'AristideWafo/company-brain-for-asso'
         env:
-          VALIDATOR_REF: ${{ inputs.validator_ref || 'v0.1.0' }}
+          VALIDATOR_REF: ${{ inputs.validator_ref || 'v1.0.0' }}
         run: |
           set -euo pipefail
           if ! [[ "${VALIDATOR_REF}" =~ ^[A-Za-z0-9._/-]+$ ]]; then

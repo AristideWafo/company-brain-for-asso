@@ -562,3 +562,41 @@ resume: "Contient un téléphone 06 12 34 56 78."
     err_payload = json.loads(capsys.readouterr().out)
     assert err_payload["valid"] is False
     assert err_payload["error_count"] >= 1
+
+
+@pytest.mark.parametrize(
+    "pii_text",
+    [
+        "Tel NBSP: 06\u00a012\u00a034\u00a056\u00a078",
+        "Tel narrow NBSP: 06\u202f12\u202f34\u202f56\u202f78",
+        "Tel intl NBSP: +33\u00a06\u202f12\u00a034\u00a056\u00a078",
+        "Tel 4-3-3: 0612 345 678",
+        "Tel 2-3-3-2: 06 123 456 78",
+        "IBAN minuscule: fr76 3000 6000 0112 3456 7890 189",
+    ],
+)
+def test_rgpd_detects_unicode_spaces_3digit_phones_and_lowercase_iban(pii_text: str) -> None:
+    findings = scan_text(pii_text)
+    assert len(findings) == 1
+
+
+def test_rgpd_detects_pii_in_frontmatter_dict_keys_without_echoing_raw_key(tmp_path: Path) -> None:
+    n1 = tmp_path / "n1"
+    _write_doc(
+        n1 / "notes" / "key-pii.md",
+        """
+id: note/key-pii
+type: note
+niveau: 1
+meta:
+  "alice.secret@gmail.com": "contact"
+resume: "Note propre."
+""",
+    )
+    report = validate_directories({1: n1})
+    assert report.valid is False
+    rgpd_issues = [i for i in report.issues if i.rule == "rgpd"]
+    assert len(rgpd_issues) == 1
+    assert "alice.secret@gmail.com" not in rgpd_issues[0].message
+    assert "alice.secret@gmail.com" not in (rgpd_issues[0].field or "")
+
